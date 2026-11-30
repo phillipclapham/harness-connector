@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import logging
 import os
 import sys
 import threading
+from typing import Any
 from importlib import resources
 from pathlib import Path
 
 from anneal_memory import remote as r
 from anneal_memory.remote_oauth import OAuth
 
-from .session import MODERN, HarnessSession, webhook_sender
+from .session import HEADER_MISMATCH, MODERN, HarnessSession, webhook_sender
 from .store import DEFAULT_ROLLING_CAP, EMPTY_ROLLING, MIN_ROLLING_CAP, Store, install_file
 
 logger = logging.getLogger("harness-connector")
@@ -72,6 +74,16 @@ def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: in
             """The header's value; a header sent twice reads as a value no body can match, so it is refused, not guessed at."""
             vals = self.headers.get_all(name) or []
             return vals[0] if len(vals) == 1 else (None if not vals else "\0repeated")
+
+        def _send(self, status: int, body: bytes = b"", *a: Any, **k: Any) -> None:
+            """A HeaderMismatch is HTTP 400 (the spec); the package's handler would send every session reply as 200."""
+            if status == 200 and b"-32020" in body[:200]:
+                try:
+                    if json.loads(body).get("error", {}).get("code") == HEADER_MISMATCH:
+                        status = 400
+                except (ValueError, AttributeError):
+                    pass
+            super()._send(status, body, *a, **k)
 
         def _post(self) -> None:
             seen.version = self.headers.get("MCP-Protocol-Version")

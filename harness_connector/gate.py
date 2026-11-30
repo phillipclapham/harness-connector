@@ -12,7 +12,7 @@ This module is the whole trust boundary, kept small on purpose. The model is the
   nothing. Allowed: letters, numbers, punctuation,
   symbols and the plain space U+0020, plus ``\\n`` and ``\\t`` in the text only; a combining mark only right after a letter,
   number or symbol, at most ``MAX_MARKS`` in a row; and never a character from ``_INVISIBLE`` (the default-ignorable
-  characters those categories would admit, and the braille blank), except U+FE0F right after a symbol (emoji). Every
+  characters those categories would admit, and the braille blank). Every
   other space, control, format, private-use and unassigned character is refused;
 * the form shows the destination JSON-quoted on one labelled line and every line of the text behind a fixed quote bar, then
   the text's length, how many of its characters are not ASCII, and the start of its sha256, so nothing the model supplies
@@ -50,7 +50,6 @@ KEY_BYTES = 32
 QUOTE_BAR = "| "
 HASH_SHOWN = 12          # hex characters of the text's sha256 the form shows
 MAX_MARKS = 3            # combining marks allowed in a row after one base character
-EMOJI_PRESENTATION = "\ufe0f"
 # Characters whose category the allowlist admits but which render as nothing. The set is the Default_Ignorable_Code_Point
 # characters (DerivedCoreProperties) whose category is L*, S* or M*, listed one by one, not a regex over a block: the
 # combining grapheme joiner U+034F, the Hangul fillers U+115F, U+1160, U+3164, U+FFA0, the Khmer inherent vowels U+17B4,
@@ -61,25 +60,16 @@ _INVISIBLE = frozenset([0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 
                         *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0), 0x2800])
 
 
-def _emoji_base(c: str) -> bool:
-    """Whether U+FE0F can mean something after ``c``: an "Other Symbol" (the emoji, the heart, the check mark). After a letter,
-    a digit or any other base it changes nothing on screen, so it is a hiding place. A So symbol with no emoji form still
-    takes it unseen (one bit each); the form's non-ASCII count shows that something is there."""
-    return unicodedata.category(c) == "So"
-
-
 def hidden_chars(value: str, *, allow: str = "") -> list[str]:
     """The characters in ``value`` (as U+XXXX) the allowlist refuses: anything but letters, numbers, punctuation, symbols,
     U+0020 and the characters in ``allow``; a combining mark that does not follow a letter, number or symbol (or its marks),
-    or is past ``MAX_MARKS`` in a row; and anything in ``_INVISIBLE``, except U+FE0F directly after a symbol (emoji)."""
+    or is past ``MAX_MARKS`` in a row; and anything in ``_INVISIBLE`` (U+FE0F included: no selector is let through)."""
     bad = []
     marks: int | None = None     # marks since the last base character; None when the previous character takes no marks
-    base = ""                    # the last base character: U+FE0F is allowed only directly after one that has an emoji form
     for c in value:
         cat = unicodedata.category(c)
         if cat[0] == "M":
-            if (marks is not None and marks < MAX_MARKS
-                    and (ord(c) not in _INVISIBLE or (c == EMOJI_PRESENTATION and marks == 0 and _emoji_base(base)))):
+            if marks is not None and marks < MAX_MARKS and ord(c) not in _INVISIBLE:
                 marks += 1
             else:
                 bad.append(f"U+{ord(c):04X}")
@@ -88,7 +78,6 @@ def hidden_chars(value: str, *, allow: str = "") -> list[str]:
         if not ok:
             bad.append(f"U+{ord(c):04X}")
         marks = 0 if ok and cat[0] in "LNS" else None
-        base = c
     return bad
 
 

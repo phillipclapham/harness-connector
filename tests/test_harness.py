@@ -163,13 +163,14 @@ def test_2_gate_refuses_everything_that_is_not_a_boolean_true(env):
     smuggled = "hi" + "".join(chr(0xFE01 + i % 14) for i in range(200))               # selectors U+FE01..FE0E after text
     hidden += [(smuggled, "x"), ("a\U000E0100", "x"), ("a\u034fb", "x"), ("a\u3164b", "x"), ("a\u2800b", "x"),
                ("a\u00a0b", "x"), ("ok", "a\u3000b"), ("e\u0301\u0301\u0301\u0301", "x"), ("\u0301a", "x"),
-               ("e\u0301\ufe0f", "x"), ("a\ufe0f", "x"), ("1\ufe0f", "x"), ("\u00e9\ufe0f", "x"), ("\u2764\ufe0f\ufe0f", "x")]
+               ("e\u0301\ufe0f", "x"), ("a\ufe0f", "x"), ("1\ufe0f", "x"), ("\u00e9\ufe0f", "x"), ("\u2764\ufe0f", "x"),
+               ("\u00a6\ufe0f", "x"), ("\u2764\ufe0f\ufe0f", "x")]
     for text, to in hidden:
         out = call(sess, "outward_send", {"text": text, "to": to})
         assert out["isError"] and "requestState" not in out and "inputRequests" not in out, (text, to)
     assert "U+FE01, U+FE02" in text_of(call(sess, "outward_send", {"text": smuggled}))  # the first offending code points
     assert ask(sess, "line one\n\tline two")["resultType"] == "input_required"        # newline and tab are fine in text
-    for fine in ("\u2764\ufe0f love", "cafe\u0301", "e\u0301\u0301\u0301"):  # FE0F after a base; up to 3 marks
+    for fine in ("\u2764 love", "cafe\u0301", "e\u0301\u0301\u0301"):  # up to 3 marks after a base
         ask(sess, fine)
     assert ask(sess, "cafe\u0301")["inputRequests"][gate.FORM_KEY]["params"]["message"].endswith(
         "5 characters (1 not ASCII), sha256 " + sha("cafe\u0301")[:12] + ".")
@@ -400,7 +401,7 @@ def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
 
-    def post(method, params=None, bearer=token, modern=True, header=None, omit_header=False):
+    def post(method, params=None, bearer=token, modern=True, header=None, omit_header=False, extra_headers=None, drop=()):
         params = dict(params or {})
         if modern:
             params["_meta"] = {K_VERSION: MODERN, K_CAPS: CAPS}
@@ -409,12 +410,19 @@ def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):
                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": header}
         if omit_header:
             del headers["MCP-Protocol-Version"]
+        if modern:
+            headers["Mcp-Method"] = method
+            if method in ("tools/call", "resources/read"):
+                headers["Mcp-Name"] = params.get("name") or params.get("uri")
+        headers.update(extra_headers or {})
+        for d in drop:
+            headers.pop(d, None)
         req = urllib.request.Request(url, method="POST", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
                                      headers=headers)
         try:
             body = urllib.request.urlopen(req, timeout=10).read().decode()
         except urllib.error.HTTPError as e:
-            return e.code
+            return e.code if e.code in (401,) else (e.code, json.loads(e.read()))
         if "data:" in body:
             body = [x[5:].strip() for x in body.splitlines() if x.startswith("data:")][0]
         reply = json.loads(body)
@@ -438,6 +446,15 @@ def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):
         assert (len(lines(data / "receipts.jsonl")) if (data / "receipts.jsonl").exists() else 0) == n
         assert not post("tools/call", {"name": "orient", "arguments": {}})["isError"]          # the matching header works
         assert post("tools/list", bearer="wrong") == 401
+        # routing headers over the wire: a mismatch or a missing one is HTTP 400 + -32020 and nothing runs
+        for kw in ({"extra_headers": {"Mcp-Method": "tools/list"}}, {"extra_headers": {"Mcp-Name": "log_work"}},
+                   {"drop": ("Mcp-Method",)}, {"drop": ("Mcp-Name",)}):
+            code, body = post("tools/call", {"name": "orient", "arguments": {}}, **kw)
+            assert code == 400 and body["error"]["code"] == -32020, kw
+        import base64
+        assert not post("tools/call", {"name": "orient", "arguments": {}},
+                        extra_headers={"Mcp-Name": "=?base64?" + base64.b64encode(b"orient").decode() + "?="})["isError"]
+        assert post("tools/call", {"name": "orient", "arguments": {}}, extra_headers={"Mcp-Name": "=?base64?!!?="})[0] == 400
         assert SKILLS in post("server/discover")["capabilities"]["extensions"]
         skills = post("skills/list")["skills"]
         assert [s["frontmatter"]["name"] for s in skills] == ["wrap"]
@@ -541,21 +558,25 @@ def test_10_a_pending_form_survives_a_restart_of_the_server(env, tmp_path, monke
 
 def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, monkeypatch):
     store, sent, sess = env
-    # Mcp-Method / Mcp-Name: a header that is present must match the body; nothing runs on a mismatch
+    # Mcp-Method / Mcp-Name (spec 2026-07-28): required on a modern request and equal to the body; nothing runs otherwise
     hdr = {"m": None, "n": None}
     routed = HarnessSession(Store(tmp_path / "data", rolling_cap=500), sent, routing_headers=lambda: (hdr["m"], hdr["n"]))
     n = len(lines(routed.store.receipts_path)) if routed.store.receipts_path.exists() else 0
-    for m, nm in (("tools/list", "orient"), ("tools/call", "log_work"), (None, "log_work")):
+    orient = {"name": "orient", "arguments": {}}
+    for m, nm in (("tools/list", "orient"), ("tools/call", "log_work"), (None, "orient"), ("tools/call", None),
+                  ("tools/call", "=?base64?!!?=")):
         hdr.update(m=m, n=nm)
-        out = rpc(routed, "tools/call", {"name": "orient", "arguments": {}})
-        assert out["error"]["code"] == -32001, (m, nm)
+        assert rpc(routed, "tools/call", orient)["error"]["code"] == -32020, (m, nm)
     assert (len(lines(routed.store.receipts_path)) if routed.store.receipts_path.exists() else 0) == n
     hdr.update(m="tools/call", n="orient")
-    assert not rpc(routed, "tools/call", {"name": "orient", "arguments": {}})["result"]["isError"]
-    hdr.update(m="tools/list", n=None)                           # the older era is held to the same headers
-    assert rpc(routed, "tools/call", {"name": "log_work", "arguments": {"text": "x"}}, modern=False)["error"]["code"] == -32001
-    hdr.update(m=None, n=None)                                   # absent headers are let through
-    assert not rpc(routed, "tools/call", {"name": "orient", "arguments": {}})["result"]["isError"]
+    assert not rpc(routed, "tools/call", orient)["result"]["isError"]
+    hdr.update(m="tools/list", n="x")                            # an Mcp-Name on a method with no name is not read
+    assert "tools" in rpc(routed, "tools/list")["result"]
+    hdr.update(m="tools/list", n=None)                           # the older era: a present header must match, an absent one is fine
+    assert rpc(routed, "tools/call", {"name": "log_work", "arguments": {"text": "x"}}, modern=False)["error"]["code"] == -32020
+    hdr.update(m=None, n=None)
+    assert not rpc(routed, "tools/call", orient, modern=False)["result"]["isError"]
+    assert rpc(routed, "tools/call", orient)["error"]["code"] == -32020
     # one stored key, three purposes: a form's MAC is not a wrap's base and the other way round
     assert len({sess.key, sess.form_key, sess.wrap_key}) == 3
     assert wrap_base(sess.form_key, "x", 1) != wrap_base(sess.wrap_key, "x", 1)
@@ -573,7 +594,8 @@ def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, mo
         return b"operator edit\n"
     monkeypatch.setattr(sess.store, "rolling_bytes", flip)
     out = call(sess, "wrap_commit", {"text": "new memory", "base": wrap_base(sess.wrap_key, store.rolling(), 1), "through": 1})
-    assert out["isError"] and "changed while the wrap" in text_of(out)
+    assert out["isError"] and "changed after wrap_begin" in text_of(out) and "Nothing was changed" in text_of(out)
+    assert sess.store.state()["last_wrap_seq"] == 0 and "new memory" not in sess.store.rolling_path.read_text()
     # a webhook that answers 408 may have read the message: unknown, not "not sent"; another 4xx is a refusal
     from harness_connector import session as sm
     class Op:

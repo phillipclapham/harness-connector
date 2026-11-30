@@ -13,6 +13,7 @@ never blocks the other tools. Sends are at most once: a crash after the nonce is
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -29,7 +30,7 @@ from typing import Any, Callable, Optional
 from anneal_memory import remote as r
 
 from . import gate
-from .store import MAX_PACKET_CHARS, MAX_WORKLOG_SHOWN, Store, cut_args, wrap_base
+from .store import MAX_PACKET_CHARS, MAX_WORKLOG_SHOWN, RollingChanged, Store, cut_args, wrap_base
 
 logger = logging.getLogger("harness-connector")
 
@@ -39,6 +40,7 @@ K_VERSION = "io.modelcontextprotocol/protocolVersion"
 K_CAPS = "io.modelcontextprotocol/clientCapabilities"
 K_INFO = "io.modelcontextprotocol/clientInfo"
 K_SERVER = "io.modelcontextprotocol/serverInfo"
+HEADER_MISMATCH = -32020
 SERVER_INFO = {"name": "harness-connector", "version": "0.1.0"}
 # The older era's versions, captured when this module loads. ``serve.make_harness_server`` later adds MODERN to the package's
 # list (for its header check); the legacy ``initialize`` must never negotiate it, so it is filtered out here as well.
@@ -186,7 +188,7 @@ class HarnessSession:
         """``header_version`` returns the MCP-Protocol-Version HTTP header of the request being handled (None when it is
         absent); ``serve`` passes it, and then a modern request whose header is missing or differs from its ``_meta`` version
         is refused. Without a provider (no HTTP front, as in unit tests) the header is not checked. ``routing_headers``
-        returns the request's (Mcp-Method, Mcp-Name) headers; one that is present and differs from the body is refused."""
+        returns the request's (Mcp-Method, Mcp-Name) headers: see ``_routing_mismatch`` for what is refused."""
         self.store = store
         self.sender = sender
         self.header_version = header_version
@@ -212,11 +214,11 @@ class HarnessSession:
             params = {}
         if not isinstance(params, dict):
             return r._rpc_error(msg_id, -32602, "params must be an object")
-        mismatch = self._routing_mismatch(method, params)
-        if mismatch:
-            return r._rpc_error(msg_id, -32001, f"Header mismatch: {mismatch}")
         meta = params.get("_meta")
         modern = method == "server/discover" or (isinstance(meta, dict) and (K_VERSION in meta or K_CAPS in meta))
+        mismatch = self._routing_mismatch(method, params, modern)
+        if mismatch:
+            return r._rpc_error(msg_id, HEADER_MISMATCH, f"Header mismatch: {mismatch}")
         if modern:
             return self._modern(msg_id, method, params, meta, connector)
         return self._legacy(msg_id, method, params, connector)
@@ -279,20 +281,38 @@ class HarnessSession:
             out["cacheScope"] = "private"
         return r._rpc_result(msg_id, out)
 
-    # The routing headers a proxy may act on. A header that is present must say what the body says; an absent one is let
-    # through (claude.ai's own requests were never measured with them), so this closes the mismatch, not the omission.
-    _NAME_PARAM = {"tools/call": "name", "resources/read": "uri", "skills/get": "uri", "prompts/get": "name"}
+    # The 2026-07-28 spec (streamable-http, "Server Validation"): a modern request MUST carry Mcp-Method, and Mcp-Name on
+    # tools/call, resources/read and prompts/get; each must equal the body (Mcp-Name may be =?base64?...?= encoded). A
+    # failure is HeaderMismatch -32020 (served as HTTP 400 by serve.py). The older era is held to the same rule only for a
+    # header that is present, since it never had them.
+    _NAME_PARAM = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
 
-    def _routing_mismatch(self, method: str, params: dict[str, Any]) -> str | None:
+    @staticmethod
+    def _decode_name(value: str) -> str | None:
+        if value.startswith("=?base64?") and value.endswith("?=") and len(value) >= 11:
+            try:
+                return base64.b64decode(value[9:-2], validate=True).decode("utf-8")
+            except (ValueError, UnicodeError):
+                return None
+        return value
+
+    def _routing_mismatch(self, method: str, params: dict[str, Any], modern: bool) -> str | None:
         if self.routing_headers is None:
             return None
         h_method, h_name = self.routing_headers()
-        if h_method is not None and h_method != method:
+        if h_method is None:
+            if modern:
+                return "Mcp-Method is required"
+        elif h_method != method:
             return "Mcp-Method does not match the request's method"
-        if h_name is not None:
-            want = params.get(self._NAME_PARAM.get(method, ""))
-            if not isinstance(want, str) or h_name != want:
-                return "Mcp-Name does not match the request's name"
+        key = self._NAME_PARAM.get(method)
+        if key is None:
+            return None                     # no name to route on: an Mcp-Name here is not read
+        if h_name is None:
+            return "Mcp-Name is required" if modern else None
+        want, got = params.get(key), self._decode_name(h_name)
+        if not isinstance(want, str) or got != want:
+            return "Mcp-Name does not match the request's name"
         return None
 
     def _legacy(self, msg_id: Any, method: str, params: dict[str, Any], connector: str | None) -> dict[str, Any]:
@@ -483,9 +503,14 @@ class HarnessSession:
                          "wrap_begin, or through is not the one it gave). Call wrap_begin again and rewrite from the new packet.", error=True)
         try:
             self.store.commit_wrap(text, through, raw)
+        except RollingChanged:
+            return _text("REFUSED: rolling.md changed after wrap_begin read it. Nothing was changed. Call wrap_begin again and "
+                         "rewrite from the new packet.", error=True)
         except (OSError, ValueError) as e:
-            return _text(f"REFUSED: the wrap did not finish ({e}). rolling.md may or may not have been replaced; read it, then call "
-                         "wrap_begin again and rewrite from the new packet.", error=True)
+            logger.error("wrap_commit failed part-way: %s", e)
+            return _text(f"REFUSED: the wrap did not finish ({type(e).__name__}). rolling.md may or may not have been replaced "
+                         "and the wrap marker may not have moved; the operator should check the data directory. Call "
+                         "wrap_begin again before anything else.", error=True)
         return _text(f"Wrapped. The rolling memory is {len(stored)} characters; log entries through {through} are folded in. "
                      "The previous version is kept as rolling.prev.md.")
 
