@@ -68,10 +68,14 @@ def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: in
         session = sess
         slots = threading.BoundedSemaphore(r.MAX_CONCURRENT)
 
+        def _one_header(self, name: str) -> str | None:
+            """The header's value; a header sent twice reads as a value no body can match, so it is refused, not guessed at."""
+            vals = self.headers.get_all(name) or []
+            return vals[0] if len(vals) == 1 else (None if not vals else "\0repeated")
+
         def _post(self) -> None:
             seen.version = self.headers.get("MCP-Protocol-Version")
-            seen.method = self.headers.get("Mcp-Method")
-            seen.name = self.headers.get("Mcp-Name")
+            seen.method, seen.name = (self._one_header("Mcp-Method"), self._one_header("Mcp-Name"))
             try:
                 super()._post()
             finally:

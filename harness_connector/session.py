@@ -212,6 +212,9 @@ class HarnessSession:
             params = {}
         if not isinstance(params, dict):
             return r._rpc_error(msg_id, -32602, "params must be an object")
+        mismatch = self._routing_mismatch(method, params)
+        if mismatch:
+            return r._rpc_error(msg_id, -32001, f"Header mismatch: {mismatch}")
         meta = params.get("_meta")
         modern = method == "server/discover" or (isinstance(meta, dict) and (K_VERSION in meta or K_CAPS in meta))
         if modern:
@@ -235,10 +238,6 @@ class HarnessSession:
                     err["error"]["data"] = {"supported": [MODERN], "requested": header}
                     return err
             caps = meta[K_CAPS]
-        mismatch = self._routing_mismatch(method, params)
-        if mismatch:
-            err = r._rpc_error(msg_id, -32001, f"Header mismatch: {mismatch}")
-            return err
         info = meta.get(K_INFO) if isinstance(meta, dict) else None
         if isinstance(info, dict):
             client = f"{str(info.get('name'))[:40]}/{str(info.get('version'))[:20]}"
@@ -282,7 +281,7 @@ class HarnessSession:
 
     # The routing headers a proxy may act on. A header that is present must say what the body says; an absent one is let
     # through (claude.ai's own requests were never measured with them), so this closes the mismatch, not the omission.
-    _NAME_PARAM = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
+    _NAME_PARAM = {"tools/call": "name", "resources/read": "uri", "skills/get": "uri", "prompts/get": "name"}
 
     def _routing_mismatch(self, method: str, params: dict[str, Any]) -> str | None:
         if self.routing_headers is None:
@@ -485,7 +484,8 @@ class HarnessSession:
         try:
             self.store.commit_wrap(text, through, raw)
         except (OSError, ValueError) as e:
-            return _text(f"REFUSED: {e}. Nothing changed. Call wrap_begin again and rewrite from the new packet.", error=True)
+            return _text(f"REFUSED: the wrap did not finish ({e}). rolling.md may or may not have been replaced; read it, then call "
+                         "wrap_begin again and rewrite from the new packet.", error=True)
         return _text(f"Wrapped. The rolling memory is {len(stored)} characters; log entries through {through} are folded in. "
                      "The previous version is kept as rolling.prev.md.")
 

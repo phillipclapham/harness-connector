@@ -163,13 +163,13 @@ def test_2_gate_refuses_everything_that_is_not_a_boolean_true(env):
     smuggled = "hi" + "".join(chr(0xFE01 + i % 14) for i in range(200))               # selectors U+FE01..FE0E after text
     hidden += [(smuggled, "x"), ("a\U000E0100", "x"), ("a\u034fb", "x"), ("a\u3164b", "x"), ("a\u2800b", "x"),
                ("a\u00a0b", "x"), ("ok", "a\u3000b"), ("e\u0301\u0301\u0301\u0301", "x"), ("\u0301a", "x"),
-               ("e\u0301\ufe0f", "x"), ("a\ufe0f", "x"), ("\u00e9\ufe0f", "x"), ("\u2764\ufe0f\ufe0f", "x")]
+               ("e\u0301\ufe0f", "x"), ("a\ufe0f", "x"), ("1\ufe0f", "x"), ("\u00e9\ufe0f", "x"), ("\u2764\ufe0f\ufe0f", "x")]
     for text, to in hidden:
         out = call(sess, "outward_send", {"text": text, "to": to})
         assert out["isError"] and "requestState" not in out and "inputRequests" not in out, (text, to)
     assert "U+FE01, U+FE02" in text_of(call(sess, "outward_send", {"text": smuggled}))  # the first offending code points
     assert ask(sess, "line one\n\tline two")["resultType"] == "input_required"        # newline and tab are fine in text
-    for fine in ("1\ufe0f", "\u2764\ufe0f love", "cafe\u0301", "e\u0301\u0301\u0301"):  # FE0F after a base; up to 3 marks
+    for fine in ("\u2764\ufe0f love", "cafe\u0301", "e\u0301\u0301\u0301"):  # FE0F after a base; up to 3 marks
         ask(sess, fine)
     assert ask(sess, "cafe\u0301")["inputRequests"][gate.FORM_KEY]["params"]["message"].endswith(
         "5 characters (1 not ASCII), sha256 " + sha("cafe\u0301")[:12] + ".")
@@ -552,6 +552,8 @@ def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, mo
     assert (len(lines(routed.store.receipts_path)) if routed.store.receipts_path.exists() else 0) == n
     hdr.update(m="tools/call", n="orient")
     assert not rpc(routed, "tools/call", {"name": "orient", "arguments": {}})["result"]["isError"]
+    hdr.update(m="tools/list", n=None)                           # the older era is held to the same headers
+    assert rpc(routed, "tools/call", {"name": "log_work", "arguments": {"text": "x"}}, modern=False)["error"]["code"] == -32001
     hdr.update(m=None, n=None)                                   # absent headers are let through
     assert not rpc(routed, "tools/call", {"name": "orient", "arguments": {}})["result"]["isError"]
     # one stored key, three purposes: a form's MAC is not a wrap's base and the other way round

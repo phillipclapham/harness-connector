@@ -12,7 +12,7 @@ This module is the whole trust boundary, kept small on purpose. The model is the
   nothing. Allowed: letters, numbers, punctuation,
   symbols and the plain space U+0020, plus ``\\n`` and ``\\t`` in the text only; a combining mark only right after a letter,
   number or symbol, at most ``MAX_MARKS`` in a row; and never a character from ``_INVISIBLE`` (the default-ignorable
-  characters those categories would admit, and the braille blank), except U+FE0F right after a symbol (emoji) or keycap digit. Every
+  characters those categories would admit, and the braille blank), except U+FE0F right after a symbol (emoji). Every
   other space, control, format, private-use and unassigned character is refused;
 * the form shows the destination JSON-quoted on one labelled line and every line of the text behind a fixed quote bar, then
   the text's length, how many of its characters are not ASCII, and the start of its sha256, so nothing the model supplies
@@ -62,15 +62,16 @@ _INVISIBLE = frozenset([0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 
 
 
 def _emoji_base(c: str) -> bool:
-    """Whether U+FE0F can mean something after ``c``: an "Other Symbol" (the emoji, the heart, the check mark) or one of the
-    keycap digits 0-9. After a letter or any other base it changes nothing on screen, so it is a hiding place."""
-    return unicodedata.category(c) == "So" or c in "0123456789"
+    """Whether U+FE0F can mean something after ``c``: an "Other Symbol" (the emoji, the heart, the check mark). After a letter,
+    a digit or any other base it changes nothing on screen, so it is a hiding place. A So symbol with no emoji form still
+    takes it unseen (one bit each); the form's non-ASCII count shows that something is there."""
+    return unicodedata.category(c) == "So"
 
 
 def hidden_chars(value: str, *, allow: str = "") -> list[str]:
     """The characters in ``value`` (as U+XXXX) the allowlist refuses: anything but letters, numbers, punctuation, symbols,
     U+0020 and the characters in ``allow``; a combining mark that does not follow a letter, number or symbol (or its marks),
-    or is past ``MAX_MARKS`` in a row; and anything in ``_INVISIBLE``, except U+FE0F directly after a symbol (emoji) or keycap digit."""
+    or is past ``MAX_MARKS`` in a row; and anything in ``_INVISIBLE``, except U+FE0F directly after a symbol (emoji)."""
     bad = []
     marks: int | None = None     # marks since the last base character; None when the previous character takes no marks
     base = ""                    # the last base character: U+FE0F is allowed only directly after one that has an emoji form
