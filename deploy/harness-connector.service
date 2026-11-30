@@ -7,6 +7,7 @@ Description=harness-connector (MCP work harness)
 [Service]
 ExecStart=%h/.local/bin/harness-connector serve --data %h/harness-data --token-file %h/harness-data/tokens --host 127.0.0.1 --port 8770 --oauth-issuer https://harness.example.com
 Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
