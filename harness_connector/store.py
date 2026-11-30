@@ -33,6 +33,7 @@ from typing import Any
 
 MAX_PROFILE_BYTES = 32 * 1024
 DEFAULT_ROLLING_CAP = 6000
+MIN_ROLLING_CAP = 200     # smaller caps are refused at the command line: a wrap needs room for a few lines
 ROLLING_READ_FACTOR = 8   # rolling.md is read up to this many bytes per character of the cap (UTF-8 needs at most 4)
 MAX_ARG_DEPTH = 32        # a receipt's copy of the arguments stops descending at this nesting depth (the cut is marked)
 EMPTY_ROLLING = "(empty: no wrap has run yet. The first wrap writes this file.)\n"
@@ -290,7 +291,15 @@ class Store:
     def commit_wrap(self, new_text: str, through: int, old: bytes) -> None:
         """Keep ``old`` (the bytes the wrap was checked against) as .prev, install the new rolling file, then advance the
         wrap marker (in that order, so a crash between the last two leaves entries to fold again rather than entries marked
-        folded that were not). An operator edit made to rolling.md after that read is replaced without being kept."""
+        folded that were not). The file is read once more right before the replace and the wrap is refused (ValueError) if
+        it no longer equals ``old``, so an operator edit is lost only if it lands in the few microseconds between that read
+        and the rename; a file cannot be locked against an editor, so that window is narrowed, not closed."""
+        try:
+            now = self.rolling_bytes()
+        except OSError as e:
+            raise OSError(f"rolling.md could not be read again before the replace ({e.strerror or type(e).__name__})") from None
+        if now != old:
+            raise ValueError("rolling.md changed while the wrap was being checked")
         install_file(self.prev_path, old, replace=True)
         atomic_write(self.rolling_path, self.stored_rolling(new_text))
         atomic_write(self.state_path, json.dumps({"last_wrap_seq": through}) + "\n")

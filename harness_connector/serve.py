@@ -20,7 +20,7 @@ from anneal_memory import remote as r
 from anneal_memory.remote_oauth import OAuth
 
 from .session import MODERN, HarnessSession, webhook_sender
-from .store import DEFAULT_ROLLING_CAP, EMPTY_ROLLING, Store, install_file
+from .store import DEFAULT_ROLLING_CAP, EMPTY_ROLLING, MIN_ROLLING_CAP, Store, install_file
 
 logger = logging.getLogger("harness-connector")
 
@@ -45,8 +45,8 @@ def init_data_dir(root: Path) -> list[str]:
 
 def _rolling_cap(value: str) -> int:
     cap = int(value)
-    if cap < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    if cap < MIN_ROLLING_CAP:       # below this a wrap could not store even a short note
+        raise argparse.ArgumentTypeError(f"must be at least {MIN_ROLLING_CAP}")
     return cap
 
 
@@ -58,9 +58,10 @@ def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: in
     oauth = (OAuth(oauth_issuer, r.oauth_pin_path(tokens_path), r.oauth_window_path(tokens_path))
              if oauth_issuer is not None else None)
     token_path = Path(tokens_path)
-    seen = threading.local()            # the MCP-Protocol-Version header of the request this handler thread is serving
+    seen = threading.local()            # the MCP-Protocol-Version, Mcp-Method and Mcp-Name headers of the request this thread serves
     sess = HarnessSession(Store(data, rolling_cap), webhook_sender(webhook_url) if webhook_url else None,
-                          header_version=lambda: getattr(seen, "version", None))
+                          header_version=lambda: getattr(seen, "version", None),
+                          routing_headers=lambda: (getattr(seen, "method", None), getattr(seen, "name", None)))
 
     class Handler(r._Handler):
         tokens_path = token_path
@@ -69,10 +70,12 @@ def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: in
 
         def _post(self) -> None:
             seen.version = self.headers.get("MCP-Protocol-Version")
+            seen.method = self.headers.get("Mcp-Method")
+            seen.name = self.headers.get("Mcp-Name")
             try:
                 super()._post()
             finally:
-                seen.version = None
+                seen.version = seen.method = seen.name = None
 
     Handler.oauth = oauth
     return r._BoundedServer((host, port), Handler)

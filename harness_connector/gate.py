@@ -12,7 +12,7 @@ This module is the whole trust boundary, kept small on purpose. The model is the
   nothing. Allowed: letters, numbers, punctuation,
   symbols and the plain space U+0020, plus ``\\n`` and ``\\t`` in the text only; a combining mark only right after a letter,
   number or symbol, at most ``MAX_MARKS`` in a row; and never a character from ``_INVISIBLE`` (the default-ignorable
-  characters those categories would admit, and the braille blank), except U+FE0F right after its base character. Every
+  characters those categories would admit, and the braille blank), except U+FE0F right after a symbol (emoji) or keycap digit. Every
   other space, control, format, private-use and unassigned character is refused;
 * the form shows the destination JSON-quoted on one labelled line and every line of the text behind a fixed quote bar, then
   the text's length, how many of its characters are not ASCII, and the start of its sha256, so nothing the model supplies
@@ -61,17 +61,24 @@ _INVISIBLE = frozenset([0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 
                         *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0), 0x2800])
 
 
+def _emoji_base(c: str) -> bool:
+    """Whether U+FE0F can mean something after ``c``: an "Other Symbol" (the emoji, the heart, the check mark) or one of the
+    keycap digits 0-9. After a letter or any other base it changes nothing on screen, so it is a hiding place."""
+    return unicodedata.category(c) == "So" or c in "0123456789"
+
+
 def hidden_chars(value: str, *, allow: str = "") -> list[str]:
     """The characters in ``value`` (as U+XXXX) the allowlist refuses: anything but letters, numbers, punctuation, symbols,
     U+0020 and the characters in ``allow``; a combining mark that does not follow a letter, number or symbol (or its marks),
-    or is past ``MAX_MARKS`` in a row; and anything in ``_INVISIBLE``, except U+FE0F directly after its base character."""
+    or is past ``MAX_MARKS`` in a row; and anything in ``_INVISIBLE``, except U+FE0F directly after a symbol (emoji) or keycap digit."""
     bad = []
     marks: int | None = None     # marks since the last base character; None when the previous character takes no marks
+    base = ""                    # the last base character: U+FE0F is allowed only directly after one that has an emoji form
     for c in value:
         cat = unicodedata.category(c)
         if cat[0] == "M":
             if (marks is not None and marks < MAX_MARKS
-                    and (ord(c) not in _INVISIBLE or (c == EMOJI_PRESENTATION and marks == 0))):
+                    and (ord(c) not in _INVISIBLE or (c == EMOJI_PRESENTATION and marks == 0 and _emoji_base(base)))):
                 marks += 1
             else:
                 bad.append(f"U+{ord(c):04X}")
@@ -80,6 +87,7 @@ def hidden_chars(value: str, *, allow: str = "") -> list[str]:
         if not ok:
             bad.append(f"U+{ord(c):04X}")
         marks = 0 if ok and cat[0] in "LNS" else None
+        base = c
     return bad
 
 
@@ -120,6 +128,12 @@ def load_key(path: Path) -> bytes:
         logger.warning("signing key %s is %d bytes (a crash remnant): replacing it", path, len(key))
         install_file(path, secrets.token_bytes(KEY_BYTES), replace=True)
     raise OSError(f"the signing key {path} could not be created or read")
+
+
+def derive_key(master: bytes, purpose: str) -> bytes:
+    """A subkey for one use of the stored key (HMAC of the purpose label under it), so a MAC made for the approval form can
+    never verify as a wrap's base, nor the other way round."""
+    return hmac.new(master, b"harness-connector/" + purpose.encode("ascii"), hashlib.sha256).digest()
 
 
 def make_state(key: bytes, *, tool: str, principal: str | None, text: str, to: str, now: float | None = None) -> str:

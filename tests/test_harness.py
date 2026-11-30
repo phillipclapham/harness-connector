@@ -163,13 +163,13 @@ def test_2_gate_refuses_everything_that_is_not_a_boolean_true(env):
     smuggled = "hi" + "".join(chr(0xFE01 + i % 14) for i in range(200))               # selectors U+FE01..FE0E after text
     hidden += [(smuggled, "x"), ("a\U000E0100", "x"), ("a\u034fb", "x"), ("a\u3164b", "x"), ("a\u2800b", "x"),
                ("a\u00a0b", "x"), ("ok", "a\u3000b"), ("e\u0301\u0301\u0301\u0301", "x"), ("\u0301a", "x"),
-               ("e\u0301\ufe0f", "x")]
+               ("e\u0301\ufe0f", "x"), ("a\ufe0f", "x"), ("\u00e9\ufe0f", "x"), ("\u2764\ufe0f\ufe0f", "x")]
     for text, to in hidden:
         out = call(sess, "outward_send", {"text": text, "to": to})
         assert out["isError"] and "requestState" not in out and "inputRequests" not in out, (text, to)
     assert "U+FE01, U+FE02" in text_of(call(sess, "outward_send", {"text": smuggled}))  # the first offending code points
     assert ask(sess, "line one\n\tline two")["resultType"] == "input_required"        # newline and tab are fine in text
-    for fine in ("a\ufe0f", "\u2764\ufe0f love", "cafe\u0301", "e\u0301\u0301\u0301"):  # FE0F after a base; up to 3 marks
+    for fine in ("1\ufe0f", "\u2764\ufe0f love", "cafe\u0301", "e\u0301\u0301\u0301"):  # FE0F after a base; up to 3 marks
         ask(sess, fine)
     assert ask(sess, "cafe\u0301")["inputRequests"][gate.FORM_KEY]["params"]["message"].endswith(
         "5 characters (1 not ASCII), sha256 " + sha("cafe\u0301")[:12] + ".")
@@ -177,11 +177,11 @@ def test_2_gate_refuses_everything_that_is_not_a_boolean_true(env):
     for cp in (0x180B, 0x180C, 0x180D, 0x180F):
         out = call(sess, "outward_send", {"text": "hi" + chr(cp) * 3})
         assert out.get("isError") and "inputRequests" not in out and f"U+{cp:04X}" in text_of(out), hex(cp)
-    # A: every character in _INVISIBLE is refused one after a base, except U+FE0F (the emoji form of its base)
-    assert [hex(cp) for cp in sorted(gate._INVISIBLE) if not gate.hidden_chars("a" + chr(cp))] == ["0xfe0f"]
+    # A: every character in _INVISIBLE is refused one after a base, including U+FE0F (it is allowed only after a symbol or keycap base)
+    assert [hex(cp) for cp in sorted(gate._INVISIBLE) if not gate.hidden_chars("a" + chr(cp))] == []
     # A: the retry holds the verified state's text to today's rules: a state signed when U+180B passed sends nothing,
     # writes no outbox line, and is spent
-    old = gate.make_state(sess.key, tool="outward_send", principal="chat", text="hi\u180b", to="")
+    old = gate.make_state(sess.form_key, tool="outward_send", principal="chat", text="hi\u180b", to="")
     out = call(sess, "outward_send", {}, requestState=old, inputResponses=answer())
     assert out["isError"] and "Nothing was sent" in text_of(out) and not store.outbox_path.exists()
     assert "already answered" in text_of(call(sess, "outward_send", {}, requestState=old, inputResponses=answer()))
@@ -203,7 +203,7 @@ def test_3_a_state_is_single_use_and_bound_to_its_connector_and_expiry(env, monk
                 body + "!." + mac, body + "." + mac + "="):
         assert call(sess, "outward_send", {}, requestState=bad, inputResponses=answer())["isError"], bad
     assert call(sess, "outward_send", {}, requestState=fresh, inputResponses=answer(), connector="another")["isError"]
-    old = gate.make_state(sess.key, tool="outward_send", principal="chat", text="x", to="", now=time.time() - 3600)
+    old = gate.make_state(sess.form_key, tool="outward_send", principal="chat", text="x", to="", now=time.time() - 3600)
     assert call(sess, "outward_send", {}, requestState=old, inputResponses=answer())["isError"]
     assert len(sent) == 1
 
@@ -251,12 +251,12 @@ def test_5_wrap_commit_checks_base_cap_and_the_log_range(env):
     packet = text_of(call(sess, "wrap_begin"))
     base = packet.split("base: ")[1].split("\n")[0]
     through = int(packet.split("through: ")[1].split("\n")[0])
-    assert through == 1 and "decided X" in packet and base == wrap_base(sess.key, store.rolling(), 1)
+    assert through == 1 and "decided X" in packet and base == wrap_base(sess.wrap_key, store.rolling(), 1)
     assert base != sha(store.rolling() + "\0" + "1")                                                             # G: keyed, not a bare hash
     assert call(sess, "wrap_commit", {"text": "new", "base": "0" * 64, "through": through})["isError"]            # stale base
     assert call(sess, "wrap_commit", {"text": "z" * 501, "base": base, "through": through})["isError"]           # over the cap
     assert call(sess, "wrap_commit", {"text": "z" * 500, "base": base, "through": through})["isError"]           # G: cap+1 once stored
-    beyond = call(sess, "wrap_commit", {"text": "new", "base": wrap_base(sess.key, store.rolling(), 99), "through": 99})
+    beyond = call(sess, "wrap_commit", {"text": "new", "base": wrap_base(sess.wrap_key, store.rolling(), 99), "through": 99})
     assert beyond["isError"] and "outside the log" in text_of(beyond)                                             # beyond the log
     assert call(sess, "wrap_commit", {"text": "new", "base": base, "through": 0})["isError"]                     # not the packet's through
     assert call(sess, "wrap_commit", {"text": "  ", "base": base, "through": through})["isError"]
@@ -427,7 +427,7 @@ def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):
         init_data_dir(home)
         assert stat.S_IMODE(home.stat().st_mode) == 0o755 and stat.S_IMODE((home / "profile.md").stat().st_mode) == 0o600
         with pytest.raises(SystemExit):
-            main(["serve", "--data", str(tmp_path / "absent"), "--token-file", str(tokens), "--rolling-cap", "0"])
+            main(["serve", "--data", str(tmp_path / "absent"), "--token-file", str(tokens), "--rolling-cap", "199"])
         # D: a modern request whose MCP-Protocol-Version header differs from its _meta version is refused, and nothing runs
         n = len(lines(data / "receipts.jsonl")) if (data / "receipts.jsonl").exists() else 0
         wrong = post("tools/call", {"name": "orient", "arguments": {}}, header="2025-06-18")
@@ -537,3 +537,46 @@ def test_10_a_pending_form_survives_a_restart_of_the_server(env, tmp_path, monke
     os.chmod(leftover, 0o644)
     store_mod.install_file(target, b"new", replace=True)
     assert stat.S_IMODE(target.stat().st_mode) == 0o600 and target.read_bytes() == b"new"
+
+
+def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, monkeypatch):
+    store, sent, sess = env
+    # Mcp-Method / Mcp-Name: a header that is present must match the body; nothing runs on a mismatch
+    hdr = {"m": None, "n": None}
+    routed = HarnessSession(Store(tmp_path / "data", rolling_cap=500), sent, routing_headers=lambda: (hdr["m"], hdr["n"]))
+    n = len(lines(routed.store.receipts_path)) if routed.store.receipts_path.exists() else 0
+    for m, nm in (("tools/list", "orient"), ("tools/call", "log_work"), (None, "log_work")):
+        hdr.update(m=m, n=nm)
+        out = rpc(routed, "tools/call", {"name": "orient", "arguments": {}})
+        assert out["error"]["code"] == -32001, (m, nm)
+    assert (len(lines(routed.store.receipts_path)) if routed.store.receipts_path.exists() else 0) == n
+    hdr.update(m="tools/call", n="orient")
+    assert not rpc(routed, "tools/call", {"name": "orient", "arguments": {}})["result"]["isError"]
+    hdr.update(m=None, n=None)                                   # absent headers are let through
+    assert not rpc(routed, "tools/call", {"name": "orient", "arguments": {}})["result"]["isError"]
+    # one stored key, three purposes: a form's MAC is not a wrap's base and the other way round
+    assert len({sess.key, sess.form_key, sess.wrap_key}) == 3
+    assert wrap_base(sess.form_key, "x", 1) != wrap_base(sess.wrap_key, "x", 1)
+    # a wrap whose rolling.md was edited after the packet is refused and the edit stays
+    call(sess, "log_work", {"text": "decided X"})
+    packet = text_of(call(sess, "wrap_begin"))
+    base = packet.split("base: ")[1].split("\n")[0]
+    sess.store.rolling_path.write_text(store.rolling())
+    first = [True]
+    orig = sess.store.rolling_bytes
+    def flip():
+        if first[0]:
+            first[0] = False
+            return orig()
+        return b"operator edit\n"
+    monkeypatch.setattr(sess.store, "rolling_bytes", flip)
+    out = call(sess, "wrap_commit", {"text": "new memory", "base": wrap_base(sess.wrap_key, store.rolling(), 1), "through": 1})
+    assert out["isError"] and "changed while the wrap" in text_of(out)
+    # a webhook that answers 408 may have read the message: unknown, not "not sent"; another 4xx is a refusal
+    from harness_connector import session as sm
+    class Op:
+        def __init__(self, code): self.code = code
+        def open(self, *a, **k): raise urllib.error.HTTPError("https://x/", self.code, "t", {}, None)
+    for code, delivered in ((408, None), (422, False)):
+        monkeypatch.setattr(sm.urllib.request, "build_opener", lambda *a, c=code: Op(c))
+        assert sm.webhook_sender("https://x/")("t", "")[0] is delivered, code

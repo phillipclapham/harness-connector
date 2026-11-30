@@ -126,9 +126,9 @@ Sender = Callable[[str, str], "tuple[Delivered, str]"]
 def webhook_sender(url: str) -> Sender:
     """Deliver by POSTing {"text", "to"} as JSON to one https URL the operator configured. No redirects are followed.
 
-    Returns (delivered, detail). A 2xx answer is (True, ...). A 4xx answer (the webhook rejected it), a request that could
+    Returns (delivered, detail). A 2xx answer is (True, ...). A 4xx answer other than 408 (the webhook rejected it), a request that could
     not be built, a name that did not resolve and a refused connection are (False, ...): the message was not taken. Anything
-    else (a 3xx or 5xx answer, a timeout, a reset, a bad or cut-off response) may come after the webhook received the
+    else (a 408, 3xx or 5xx answer, a timeout, a reset, a bad or cut-off response) may come after the webhook received the
     message: (None, "outcome unknown ...")."""
     if not url.startswith("https://"):
         raise ValueError("the webhook URL must be https")
@@ -149,7 +149,7 @@ def webhook_sender(url: str) -> Sender:
             with opener.open(req, timeout=10) as resp:
                 return True, f"delivered to the webhook (HTTP {resp.status})"
         except urllib.error.HTTPError as e:            # an answer, and not 2xx (a redirect is not followed)
-            if 400 <= e.code < 500:
+            if 400 <= e.code < 500 and e.code != 408:     # 408: the server gave up waiting; it may have read the message
                 return False, f"the webhook rejected it (HTTP {e.code})"
             return None, f"outcome unknown: the webhook answered HTTP {e.code}"
         except urllib.error.URLError as e:
@@ -181,15 +181,20 @@ class HarnessSession:
     """Answers every JSON-RPC message the package's HTTP handler hands it."""
 
     def __init__(self, store: Store, sender: Sender | None = None,
-                 header_version: Callable[[], str | None] | None = None) -> None:
+                 header_version: Callable[[], str | None] | None = None,
+                 routing_headers: Callable[[], "tuple[str | None, str | None]"] | None = None) -> None:
         """``header_version`` returns the MCP-Protocol-Version HTTP header of the request being handled (None when it is
         absent); ``serve`` passes it, and then a modern request whose header is missing or differs from its ``_meta`` version
-        is refused. Without a provider (no HTTP front, as in unit tests) the header is not checked."""
+        is refused. Without a provider (no HTTP front, as in unit tests) the header is not checked. ``routing_headers``
+        returns the request's (Mcp-Method, Mcp-Name) headers; one that is present and differs from the body is refused."""
         self.store = store
         self.sender = sender
         self.header_version = header_version
         self.lock = threading.RLock()
+        self.routing_headers = routing_headers
         self.key = gate.load_key(store.key_path)
+        self.form_key = gate.derive_key(self.key, "form")      # signs the approval form's state
+        self.wrap_key = gate.derive_key(self.key, "wrap")      # signs a wrap's base
 
     def _tools(self) -> tuple[str, ...]:   # the package's HTTP handler asks which tool names the session serves
         return tuple(TOOL_DEFS)
@@ -230,6 +235,10 @@ class HarnessSession:
                     err["error"]["data"] = {"supported": [MODERN], "requested": header}
                     return err
             caps = meta[K_CAPS]
+        mismatch = self._routing_mismatch(method, params)
+        if mismatch:
+            err = r._rpc_error(msg_id, -32001, f"Header mismatch: {mismatch}")
+            return err
         info = meta.get(K_INFO) if isinstance(meta, dict) else None
         if isinstance(info, dict):
             client = f"{str(info.get('name'))[:40]}/{str(info.get('version'))[:20]}"
@@ -270,6 +279,22 @@ class HarnessSession:
             out["ttlMs"] = 0
             out["cacheScope"] = "private"
         return r._rpc_result(msg_id, out)
+
+    # The routing headers a proxy may act on. A header that is present must say what the body says; an absent one is let
+    # through (claude.ai's own requests were never measured with them), so this closes the mismatch, not the omission.
+    _NAME_PARAM = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
+
+    def _routing_mismatch(self, method: str, params: dict[str, Any]) -> str | None:
+        if self.routing_headers is None:
+            return None
+        h_method, h_name = self.routing_headers()
+        if h_method is not None and h_method != method:
+            return "Mcp-Method does not match the request's method"
+        if h_name is not None:
+            want = params.get(self._NAME_PARAM.get(method, ""))
+            if not isinstance(want, str) or h_name != want:
+                return "Mcp-Name does not match the request's name"
+        return None
 
     def _legacy(self, msg_id: Any, method: str, params: dict[str, Any], connector: str | None) -> dict[str, Any]:
         if method == "initialize":
@@ -421,7 +446,7 @@ class HarnessSession:
                 if total > len(entries) else "")
         body = "\n".join(line for _, line in entries) or "(no new log entries since the last wrap)"
         return _text(f"WRAP PACKET. Rewrite the rolling memory from this packet only (see the wrap skill).\n"
-                     f"base: {wrap_base(self.key, raw.decode('utf-8', 'surrogateescape'), through)}\nthrough: {through}\ncap: {self.store.rolling_cap} characters\n{more}\n"
+                     f"base: {wrap_base(self.wrap_key, raw.decode('utf-8', 'surrogateescape'), through)}\nthrough: {through}\ncap: {self.store.rolling_cap} characters\n{more}\n"
                      f"## Current rolling memory\n{rolling}\n\n## Work log since the last wrap\n{body}\n")
 
     def _rolling_for_wrap(self) -> tuple[bytes, dict[str, Any] | None]:
@@ -453,11 +478,14 @@ class HarnessSession:
         raw, problem = self._rolling_for_wrap()
         if problem:
             return problem
-        want = wrap_base(self.key, raw.decode("utf-8", "surrogateescape"), through)
+        want = wrap_base(self.wrap_key, raw.decode("utf-8", "surrogateescape"), through)
         if not hmac.compare_digest(base.encode("utf-8", "surrogatepass"), want.encode("ascii")):
             return _text("REFUSED: base does not match the current rolling memory with this through (the memory changed since "
                          "wrap_begin, or through is not the one it gave). Call wrap_begin again and rewrite from the new packet.", error=True)
-        self.store.commit_wrap(text, through, raw)
+        try:
+            self.store.commit_wrap(text, through, raw)
+        except (OSError, ValueError) as e:
+            return _text(f"REFUSED: {e}. Nothing changed. Call wrap_begin again and rewrite from the new packet.", error=True)
         return _text(f"Wrapped. The rolling memory is {len(stored)} characters; log entries through {through} are folded in. "
                      "The previous version is kept as rolling.prev.md.")
 
@@ -471,7 +499,7 @@ class HarnessSession:
         state_blob = params.get("requestState")
         if state_blob is None:
             return self._send_ask(args, caps, connector)
-        st = gate.read_state(self.key, state_blob, tool="outward_send", principal=connector)
+        st = gate.read_state(self.form_key, state_blob, tool="outward_send", principal=connector)
         if st is None:
             return _text("REFUSED: the form's state failed verification (shape, signature, expiry, tool or connector). Nothing was sent. Ask again.", error=True)
         if not _form_capable(caps):          # checked before the nonce is spent, so the form stays answerable from a real client
@@ -528,7 +556,7 @@ class HarnessSession:
             return _text(f"REFUSED: {problem}. Nothing was asked or sent.", error=True)
         if not _form_capable(caps):
             return _text(self._NO_FORM, error=True)
-        state = gate.make_state(self.key, tool="outward_send", principal=connector, text=text, to=to)
+        state = gate.make_state(self.form_key, tool="outward_send", principal=connector, text=text, to=to)
         if len(state) > gate.MAX_STATE_BYTES:
             return _text("REFUSED: this text is too large to carry through the approval form. Shorten it. Nothing was asked or sent.", error=True)
         return {"resultType": "input_required", "inputRequests": gate.form_request(text, to), "requestState": state}
