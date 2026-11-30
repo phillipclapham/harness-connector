@@ -222,10 +222,12 @@ class Store:
         return ROLLING_READ_FACTOR * self.rolling_cap
 
     def rolling_bytes(self) -> bytes:
-        """All of rolling.md as one read (EMPTY_ROLLING's bytes if it is missing). The wrap shows a chat and signs its
-        ``base`` from this one read, so what was shown is what was signed. Raises OSError if the file cannot be read."""
+        """rolling.md as one read of at most ``rolling_bound`` + 1 bytes (EMPTY_ROLLING's bytes if it is missing); a result
+        longer than ``rolling_bound`` means the file is too long, and the rest is never read. The wrap shows a chat and signs
+        its ``base`` from this one read, so what was shown is what was signed. Raises OSError if the file cannot be read."""
         try:
-            return self.rolling_path.read_bytes()
+            with open(self.rolling_path, "rb") as fh:
+                return fh.read(self.rolling_bound + 1)
         except FileNotFoundError:
             return EMPTY_ROLLING.encode("utf-8")
 
@@ -289,14 +291,10 @@ class Store:
         """A new rolling memory as ``commit_wrap`` stores it: trailing newlines stripped, exactly one put back."""
         return text.rstrip("\n") + "\n"
 
-    def commit_wrap(self, new_text: str, through: int) -> None:
-        """Keep the old rolling file as .prev (its bytes as they are, even past what ``rolling`` reads), install the new one,
-        then advance the wrap marker (in that order, so a crash between the last two leaves entries to fold again rather
-        than entries marked folded that were not)."""
-        try:
-            old = self.rolling_path.read_bytes()
-        except FileNotFoundError:
-            old = EMPTY_ROLLING.encode("utf-8")
+    def commit_wrap(self, new_text: str, through: int, old: bytes) -> None:
+        """Keep ``old`` (the bytes the wrap was checked against) as .prev, install the new rolling file, then advance the
+        wrap marker (in that order, so a crash between the last two leaves entries to fold again rather than entries marked
+        folded that were not). An operator edit made to rolling.md after that read is replaced without being kept."""
         install_file(self.prev_path, old, replace=True)
         atomic_write(self.rolling_path, self.stored_rolling(new_text))
         atomic_write(self.state_path, json.dumps({"last_wrap_seq": through}) + "\n")

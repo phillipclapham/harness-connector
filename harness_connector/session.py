@@ -433,7 +433,7 @@ class HarnessSession:
             return b"", _text(f"REFUSED: rolling.md could not be read ({e.strerror or type(e).__name__}); the operator should check "
                               "the file. Nothing changed.", error=True)
         if len(raw) > self.store.rolling_bound:
-            return b"", _text(f"REFUSED: rolling.md is {len(raw)} bytes, longer than the {self.store.rolling_bound} a wrap can show; "
+            return b"", _text(f"REFUSED: rolling.md is longer than the {self.store.rolling_bound} bytes a wrap can show; "
                               "the operator should shorten it. Nothing changed.", error=True)
         return raw, None
 
@@ -457,7 +457,7 @@ class HarnessSession:
         if not hmac.compare_digest(base.encode("utf-8", "surrogatepass"), want.encode("ascii")):
             return _text("REFUSED: base does not match the current rolling memory with this through (the memory changed since "
                          "wrap_begin, or through is not the one it gave). Call wrap_begin again and rewrite from the new packet.", error=True)
-        self.store.commit_wrap(text, through)
+        self.store.commit_wrap(text, through, raw)
         return _text(f"Wrapped. The rolling memory is {len(stored)} characters; log entries through {through} are folded in. "
                      "The previous version is kept as rolling.prev.md.")
 
