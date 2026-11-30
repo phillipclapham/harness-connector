@@ -52,7 +52,7 @@ def sha(text: str) -> str:
 
 def wrap_base(key: bytes, rolling: str, through: int) -> str:
     """A wrap's ``base``: an HMAC-SHA256 under the session key that binds the rolling memory (the whole file, as
-    ``Store.rolling_text`` returns it, not the bounded view the packet shows) AND the last log entry the packet held, so a
+    ``Store.rolling_bytes`` returns it, decoded with ``surrogateescape``) AND the last log entry the packet held, so a
     change anywhere in the file, or a commit with a different ``through`` (entries the packet never showed), is refused,
     and a base cannot be computed without the packet. ``surrogateescape`` turns the file's text back into its exact bytes."""
     return hmac.new(key, (rolling + "\0" + str(through)).encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()
@@ -230,10 +230,6 @@ class Store:
                 return fh.read(self.rolling_bound + 1)
         except FileNotFoundError:
             return EMPTY_ROLLING.encode("utf-8")
-
-    def rolling_text(self) -> str:
-        """``rolling_bytes`` decoded so its bytes stay exact (``surrogateescape``): the form the wrap's ``base`` signs."""
-        return self.rolling_bytes().decode("utf-8", "surrogateescape")
 
     def state(self) -> dict[str, Any]:
         try:
