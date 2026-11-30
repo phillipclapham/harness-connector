@@ -1,0 +1,308 @@
+"""The data directory: plain files the operator can read, back up and edit with any tool.
+
+    profile.md        who the user is and how to work with them (the operator writes it; ``init`` seeds an example)
+    rolling.md        the rolling memory, rewritten at each wrap (rolling.prev.md keeps the version before)
+    worklog.jsonl     what the chats logged, one JSON line each, with an ever-increasing seq
+    state.json        {"last_wrap_seq": n}: the log entries up to n are folded into rolling.md
+    receipts.jsonl    every call to one of the five tools with its arguments, written before the tool runs, and its outcome after
+    outbox.jsonl      every approved outward action: an "approved" line before delivery, then a line with the delivery result
+    consumed.jsonl    spent outward-action nonces (one answer per form; it only grows)
+    .state_key        the HMAC key for pending forms (0600)
+    .lock             held by the one ``serve`` process for this directory
+
+One server process per directory (``serve`` holds an exclusive lock on ``.lock``). While serving, a tool runs under the
+session's lock (an approved send's delivery runs after the lock is released: see ``session.py``). Whole-file writes
+(``atomic_write``, and the signing key via ``install_file``) are write-temp, fsync, rename or link, then fsync the directory,
+so a crash never leaves a short file; appends (``append_line``) start on a fresh line even after a torn one, loop over short
+writes and fsync, and fsync the directory too when the append created the file. Every fsync goes through ``full_fsync``.
+The signing key and the spent-nonce file are written by ``gate.py`` through these helpers, the key once at startup and the
+nonces under the session lock.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_PROFILE_BYTES = 32 * 1024
+DEFAULT_ROLLING_CAP = 6000
+ROLLING_READ_FACTOR = 8   # rolling.md is read up to this many bytes per character of the cap (UTF-8 needs at most 4)
+MAX_ARG_DEPTH = 32        # a receipt's copy of the arguments stops descending at this nesting depth (the cut is marked)
+EMPTY_ROLLING = "(empty: no wrap has run yet. The first wrap writes this file.)\n"
+MAX_WORKLOG_SHOWN = 200
+MAX_PACKET_CHARS = 60_000
+ARG_CHARS = 4000     # one argument value is cut to this in a receipt (the cut is marked)
+_TORN_SEQ = re.compile(r'\{"seq":(\d+),')   # a torn worklog line that got past its seq
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def wrap_base(key: bytes, rolling: str, through: int) -> str:
+    """A wrap's ``base``: an HMAC-SHA256 under the session key that binds the rolling memory (the whole file, as
+    ``Store.rolling_text`` returns it, not the bounded view the packet shows) AND the last log entry the packet held, so a
+    change anywhere in the file, or a commit with a different ``through`` (entries the packet never showed), is refused,
+    and a base cannot be computed without the packet. ``surrogateescape`` turns the file's text back into its exact bytes."""
+    return hmac.new(key, (rolling + "\0" + str(through)).encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()
+
+
+def full_fsync(fd: int) -> None:
+    """Flush ``fd`` to stable storage. On macOS, ``os.fsync`` only reaches the drive's cache, so ``F_FULLFSYNC`` is tried
+    first; if it fails (a file system without it), ``os.fsync`` runs instead."""
+    if sys.platform == "darwin":
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except (OSError, AttributeError):
+            pass
+    os.fsync(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        full_fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_all(fd: int, data: bytes) -> None:
+    """Write every byte of ``data`` to ``fd``, looping over short writes; a write that makes no progress raises OSError."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write: the file system accepted no bytes")
+        view = view[n:]
+
+
+def install_file(path: Path, data: bytes, *, replace: bool) -> bool:
+    """Put ``data`` at ``path`` whole or not at all: write a temp file and fsync it, then rename it over the path
+    (``replace``), or link it in only if the path does not exist yet (not ``replace``: returns False if it already did).
+    A crash leaves the old file (or none) or the new one, never a short one. A temp file left at the temp name is removed
+    first and the new one is created exclusively, so its mode is 0600 and it is never a link to somewhere else."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        write_all(fd, data)
+        full_fsync(fd)
+    finally:
+        os.close(fd)
+    if replace:
+        os.replace(tmp, path)
+    else:
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        finally:
+            tmp.unlink()
+    _fsync_dir(path.parent)
+    return True
+
+
+def atomic_write(path: Path, text: str) -> None:
+    install_file(path, text.encode("utf-8"), replace=True)
+
+
+def append_bytes(path: Path, data: bytes) -> None:
+    """Append ``data`` (whole lines, ending in a newline) and fsync. If the file's last byte is not a newline (a line torn
+    by a crash mid-append), a newline goes first, so the new line never glues onto the torn one. Whether this call created
+    the file is decided by the open itself (O_EXCL first, then the existing file; three tries if it vanishes in between),
+    and if it did, the directory is fsynced right after that open and before any byte is written, so the file's entry is
+    durable even when the write then fails (an existing file that is still empty gets the same sync, in case a creating call
+    died before it). Raises OSError if it cannot be written. Callers hold the session lock, so the
+    checks and the append are one step."""
+    for _ in range(3):
+        try:
+            fd, created = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600), True
+            break
+        except FileExistsError:
+            pass
+        try:
+            fd, created = os.open(path, os.O_RDWR | os.O_APPEND), False
+            break
+        except FileNotFoundError:     # removed between the two opens: start again
+            continue
+    else:
+        raise OSError(f"{path} was removed each time it was opened for append")
+    try:
+        size = os.fstat(fd).st_size
+        if created or size == 0:    # an empty file may be one whose creating call died before the directory sync
+            _fsync_dir(path.parent)
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            data = b"\n" + data
+        write_all(fd, data)
+        full_fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def append_line(path: Path, record: dict[str, Any]) -> None:
+    """One JSON line, appended (torn-line safe) and fsynced. Raises OSError if it cannot be written, and ValueError
+    (UnicodeEncodeError) if a string in the record cannot be encoded as UTF-8; callers decide what either means."""
+    append_bytes(path, (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+def cut_args(value: Any, depth: int = 0) -> Any:
+    """A receipt's copy of a tool's arguments: strings cut at ARG_CHARS with the cut marked, containers walked down to
+    MAX_ARG_DEPTH levels (a container below that is replaced by a marker, so deep nesting cannot exhaust the stack)."""
+    if isinstance(value, str):
+        return value if len(value) <= ARG_CHARS else value[:ARG_CHARS] + f"...[cut, {len(value)} chars]"
+    if isinstance(value, (dict, list)) and depth >= MAX_ARG_DEPTH:
+        return "...[cut, nested too deep]"
+    if isinstance(value, dict):
+        return {str(k)[:80]: cut_args(v, depth + 1) for k, v in list(value.items())[:40]}
+    if isinstance(value, list):
+        return [cut_args(v, depth + 1) for v in value[:40]]
+    return value
+
+
+class Store:
+    def __init__(self, root: str | Path, rolling_cap: int = DEFAULT_ROLLING_CAP) -> None:
+        self.root = Path(root)
+        self.rolling_cap = rolling_cap
+        self.profile_path = self.root / "profile.md"
+        self.rolling_path = self.root / "rolling.md"
+        self.prev_path = self.root / "rolling.prev.md"
+        self.worklog_path = self.root / "worklog.jsonl"
+        self.state_path = self.root / "state.json"
+        self.receipts_path = self.root / "receipts.jsonl"
+        self.outbox_path = self.root / "outbox.jsonl"
+        self.consumed_path = self.root / "consumed.jsonl"
+        self.key_path = self.root / ".state_key"
+
+    # -- reads --
+    def profile(self) -> str:
+        """The first MAX_PROFILE_BYTES of profile.md (only those are read), or a one-line placeholder naming the problem."""
+        try:
+            with open(self.profile_path, "rb") as fh:
+                raw = fh.read(MAX_PROFILE_BYTES)
+        except FileNotFoundError:
+            return "(no profile.md in the data directory yet: the operator writes one; run `harness-connector init`, which seeds an example)\n"
+        except OSError as e:
+            return f"(profile.md could not be read: {e.strerror or type(e).__name__}; the operator should check the file)\n"
+        return raw.decode("utf-8", errors="replace")
+
+    def rolling(self) -> str:
+        """rolling.md, read up to ROLLING_READ_FACTOR bytes per character of the cap; a longer file is cut there and the
+        text says so. A file that cannot be read is a one-line placeholder naming the problem."""
+        bound = self.rolling_bound
+        try:
+            with open(self.rolling_path, "rb") as fh:
+                raw = fh.read(bound + 1)
+        except FileNotFoundError:
+            return EMPTY_ROLLING
+        except OSError as e:
+            return f"(rolling.md could not be read: {e.strerror or type(e).__name__}; the operator should check the file)\n"
+        if len(raw) <= bound:
+            return raw.decode("utf-8", errors="replace")
+        return (raw[:bound].decode("utf-8", errors="replace")
+                + f"\n[cut: rolling.md is longer than {bound} bytes and only its start is shown; the operator should shorten it]\n")
+
+    @property
+    def rolling_bound(self) -> int:
+        """The most bytes of rolling.md that ``rolling`` shows and a wrap will take."""
+        return ROLLING_READ_FACTOR * self.rolling_cap
+
+    def rolling_bytes(self) -> bytes:
+        """All of rolling.md as one read (EMPTY_ROLLING's bytes if it is missing). The wrap shows a chat and signs its
+        ``base`` from this one read, so what was shown is what was signed. Raises OSError if the file cannot be read."""
+        try:
+            return self.rolling_path.read_bytes()
+        except FileNotFoundError:
+            return EMPTY_ROLLING.encode("utf-8")
+
+    def rolling_text(self) -> str:
+        """``rolling_bytes`` decoded so its bytes stay exact (``surrogateescape``): the form the wrap's ``base`` signs."""
+        return self.rolling_bytes().decode("utf-8", "surrogateescape")
+
+    def state(self) -> dict[str, Any]:
+        try:
+            st = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"last_wrap_seq": 0}
+        seq = st.get("last_wrap_seq") if isinstance(st, dict) else None
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise ValueError("state.json is damaged: refusing to guess where the last wrap ended")
+        return st
+
+    def _worklog_scan(self) -> tuple[list[dict[str, Any]], int]:
+        """(the readable entries, the highest seq any line names). A torn line is skipped, never fatal, but if it got as far
+        as its seq (``log_work`` writes seq as the first key) that seq still counts as used."""
+        out: list[dict[str, Any]] = []
+        top = 0
+        try:
+            with open(self.worklog_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        top = max([top, *(int(n) for n in _TORN_SEQ.findall(line))])
+                        continue
+                    if isinstance(rec, dict) and isinstance(rec.get("seq"), int) and not isinstance(rec["seq"], bool):
+                        out.append(rec)
+                        top = max(top, rec["seq"])
+        except FileNotFoundError:
+            pass
+        return out, top
+
+    def worklog(self) -> list[dict[str, Any]]:
+        return self._worklog_scan()[0]
+
+    def top_seq(self) -> int:
+        """The highest seq ever handed out, as far as the files show: the worklog's lines, or the wrap marker if it is higher
+        (a truncated, rotated or restored worklog must never make the next entries fall at or below the marker)."""
+        return max(self._worklog_scan()[1], self.state()["last_wrap_seq"])
+
+    def since_wrap(self) -> list[dict[str, Any]]:
+        last = self.state()["last_wrap_seq"]
+        return [r for r in self.worklog() if r["seq"] > last]
+
+    # -- writes (callers hold the session lock) --
+    def log_work(self, connector: str | None, kind: str, text: str) -> int:
+        seq = self.top_seq() + 1
+        append_line(self.worklog_path, {"seq": seq, "at": now_iso(), "connector": connector, "kind": kind, "text": text})
+        return seq
+
+    @staticmethod
+    def stored_rolling(text: str) -> str:
+        """A new rolling memory as ``commit_wrap`` stores it: trailing newlines stripped, exactly one put back."""
+        return text.rstrip("\n") + "\n"
+
+    def commit_wrap(self, new_text: str, through: int) -> None:
+        """Keep the old rolling file as .prev (its bytes as they are, even past what ``rolling`` reads), install the new one,
+        then advance the wrap marker (in that order, so a crash between the last two leaves entries to fold again rather
+        than entries marked folded that were not)."""
+        try:
+            old = self.rolling_path.read_bytes()
+        except FileNotFoundError:
+            old = EMPTY_ROLLING.encode("utf-8")
+        install_file(self.prev_path, old, replace=True)
+        atomic_write(self.rolling_path, self.stored_rolling(new_text))
+        atomic_write(self.state_path, json.dumps({"last_wrap_seq": through}) + "\n")
+
+    def receipt(self, record: dict[str, Any]) -> None:
+        append_line(self.receipts_path, {"at": now_iso(), **record})
+
+    def outbox(self, record: dict[str, Any]) -> None:
+        append_line(self.outbox_path, {"at": now_iso(), **record})
