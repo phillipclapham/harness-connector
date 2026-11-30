@@ -594,7 +594,7 @@ def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, mo
         return b"operator edit\n"
     monkeypatch.setattr(sess.store, "rolling_bytes", flip)
     out = call(sess, "wrap_commit", {"text": "new memory", "base": wrap_base(sess.wrap_key, store.rolling(), 1), "through": 1})
-    assert out["isError"] and "changed after wrap_begin" in text_of(out) and "Nothing was changed" in text_of(out)
+    assert out["isError"] and "changed after wrap_begin" in text_of(out) and "was not replaced" in text_of(out)
     assert sess.store.state()["last_wrap_seq"] == 0 and "new memory" not in sess.store.rolling_path.read_text()
     # a webhook that answers 408 may have read the message: unknown, not "not sent"; another 4xx is a refusal
     from harness_connector import session as sm

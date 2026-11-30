@@ -176,7 +176,7 @@ def cut_args(value: Any, depth: int = 0) -> Any:
 
 
 class RollingChanged(ValueError):
-    """rolling.md no longer holds the bytes a wrap was checked against; nothing was written."""
+    """rolling.md no longer holds the bytes a wrap was checked against, so it was not replaced (rolling.prev.md was already rewritten)."""
 
 
 class Store:

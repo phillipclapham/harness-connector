@@ -504,7 +504,7 @@ class HarnessSession:
         try:
             self.store.commit_wrap(text, through, raw)
         except RollingChanged:
-            return _text("REFUSED: rolling.md changed after wrap_begin read it. Nothing was changed. Call wrap_begin again and "
+            return _text("REFUSED: rolling.md changed after wrap_begin read it, so it was not replaced. Call wrap_begin again and "
                          "rewrite from the new packet.", error=True)
         except (OSError, ValueError) as e:
             logger.error("wrap_commit failed part-way: %s", e)

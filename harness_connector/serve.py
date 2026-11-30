@@ -14,9 +14,9 @@ import logging
 import os
 import sys
 import threading
-from typing import Any
 from importlib import resources
 from pathlib import Path
+from typing import Any
 
 from anneal_memory import remote as r
 from anneal_memory.remote_oauth import OAuth
@@ -77,7 +77,7 @@ def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: in
 
         def _send(self, status: int, body: bytes = b"", *a: Any, **k: Any) -> None:
             """A HeaderMismatch is HTTP 400 (the spec); the package's handler would send every session reply as 200."""
-            if status == 200 and b"-32020" in body[:200]:
+            if status == 200 and b"-32020" in body:
                 try:
                     if json.loads(body).get("error", {}).get("code") == HEADER_MISMATCH:
                         status = 400
