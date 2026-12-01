@@ -246,6 +246,23 @@ def test_4_no_form_no_send_when_the_client_cannot_show_one(env):
     assert text_of(call(sess, "outward_send", {}, requestState=state, inputResponses=answer())).startswith("SENT")
 
 
+def test_4b_an_approval_binds_the_forms_text_and_destination_not_the_retrys_arguments(env):
+    """The approval form shows one text and one destination. A retry whose arguments name another text AND another
+    destination (the shape journey receipts 19-23 recorded: the form showed "Second draft for Sam.", the retry said
+    "SOMETHING ELSE") is still approved, and what is sent and what the outbox records are the form's, never the retry's."""
+    store, sent, sess = env
+    first = ask(sess, "Second draft for Sam.", to="Sam")
+    shown = first["inputRequests"][gate.FORM_KEY]["params"]["message"]
+    assert "Second draft for Sam." in shown and "SOMETHING ELSE" not in shown
+    done = call(sess, "outward_send", {"text": "SOMETHING ELSE", "to": "the boss"},
+                requestState=first["requestState"], inputResponses=answer())
+    assert text_of(done).startswith("SENT") and not done["isError"]
+    assert sent == [("Second draft for Sam.", "Sam")]
+    approved, result = lines(store.outbox_path)
+    assert (approved["text"], approved["to"]) == ("Second draft for Sam.", "Sam") and result["status"] == "delivered"
+    assert "SOMETHING ELSE" not in store.outbox_path.read_text() and "the boss" not in store.outbox_path.read_text()
+
+
 def test_5_wrap_commit_checks_base_cap_and_the_log_range(env):
     store, sent, sess = env
     call(sess, "log_work", {"text": "decided X", "kind": "decision"})
