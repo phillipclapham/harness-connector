@@ -4,7 +4,7 @@ A small work harness you add to claude.ai as a custom connector. Any chat that h
 
 It is a plain Python server on your own box, with your data in files you can read. Nothing here calls a model.
 
-This is the first minimal harness that lives entirely in an MCP connector: a reference you can self-host. If you'd rather not run the box, [Clapham Digital](https://claphamdigital.com) hosts it.
+This is a minimal harness that lives entirely in an MCP connector: a reference you can self-host. If you'd rather not run the box, [Clapham Digital](https://claphamdigital.com) hosts it.
 
 ## What a chat gets
 

@@ -571,7 +571,7 @@ class HarnessSession:
         if hidden:
             return (f"the text or destination holds characters the form would not show ({', '.join(hidden[:8])}"
                     f"{', ...' if len(hidden) > 8 else ''}); allowed are letters, numbers, punctuation, symbols, a few "
-                    "combining marks after a letter, number or symbol, and the plain space, plus line breaks in the text only")
+                    "combining marks after a letter, number or symbol, and the plain space, plus newlines (LF) in the text only")
         return None
 
     def _send_ask(self, args: dict[str, Any], caps: dict[str, Any], connector: str | None) -> dict[str, Any]:
