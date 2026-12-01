@@ -86,7 +86,7 @@ def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: in
             super()._send(status, body, *a, **k)
 
         def _post(self) -> None:
-            seen.version = self.headers.get("MCP-Protocol-Version")
+            seen.version = self._one_header("MCP-Protocol-Version")
             seen.method, seen.name = (self._one_header("Mcp-Method"), self._one_header("Mcp-Name"))
             try:
                 super()._post()

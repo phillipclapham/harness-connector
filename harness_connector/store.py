@@ -40,7 +40,7 @@ EMPTY_ROLLING = "(empty: no wrap has run yet. The first wrap writes this file.)\
 MAX_WORKLOG_SHOWN = 200
 MAX_PACKET_CHARS = 60_000
 ARG_CHARS = 4000     # one argument value is cut to this in a receipt (the cut is marked)
-_TORN_SEQ = re.compile(r'\{"seq":(\d+),')   # a torn worklog line that got past its seq
+_TORN_SEQ = re.compile(r'\{"seq":(\d{1,15}),')   # a torn worklog line that got past its seq
 
 
 def now_iso() -> str:

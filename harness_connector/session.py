@@ -369,7 +369,7 @@ class HarnessSession:
             json.dumps(args, ensure_ascii=False).encode("utf-8")
         except (ValueError, TypeError, RecursionError):   # a lone surrogate (valid JSON "\ud800"), or nesting too deep to encode
             return _text("REFUSED: the arguments cannot be stored (a lone surrogate, or nesting too deep), so nothing ran.", error=True)
-        call_id = secrets.token_hex(4)
+        call_id = secrets.token_hex(16)
         answer = None
         responses = params.get("inputResponses")
         if isinstance(responses, dict):
@@ -534,7 +534,7 @@ class HarnessSession:
         except OSError:
             return _text("REFUSED: the gate could not record the answer, so nothing was sent.", error=True)
         if not fresh:
-            return _text("REFUSED: this form was already answered. Nothing was sent. Ask again for a new one.", error=True)
+            return _text("REFUSED: this form was already answered, and that answer may have sent the message (a reply can be lost on the way back). Check the outbox before asking again for a new one.", error=True)
         problem = self._send_problem(st["text"], st["to"])   # a state signed by an older build is held to today's rules
         if problem:                                            # (its nonce is spent above, so this state is dead)
             return _text(f"REFUSED: the form's message fails the gate's checks ({problem}). Nothing was sent. The form is "
@@ -567,7 +567,7 @@ class HarnessSession:
         if (not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > MAX_SEND_BYTES
                 or not isinstance(to, str) or len(to) > MAX_TO_CHARS):
             return f"text must be 1 to {MAX_SEND_BYTES} bytes and to at most {MAX_TO_CHARS} characters"
-        hidden = gate.hidden_chars(text, allow="\n\t") + gate.hidden_chars(to)
+        hidden = gate.hidden_chars(text, allow="\n") + gate.hidden_chars(to)
         if hidden:
             return (f"the text or destination holds characters the form would not show ({', '.join(hidden[:8])}"
                     f"{', ...' if len(hidden) > 8 else ''}); allowed are letters, numbers, punctuation, symbols, a few "

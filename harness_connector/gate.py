@@ -10,7 +10,7 @@ This module is the whole trust boundary, kept small on purpose. The model is the
 * text and destination are held to an allowlist (``hidden_chars``) before anything is asked, and the verified state's text
   and destination again on the retry (``session._send_problem`` runs both), so a state signed under older rules sends
   nothing. Allowed: letters, numbers, punctuation,
-  symbols and the plain space U+0020, plus ``\\n`` and ``\\t`` in the text only; a combining mark only right after a letter,
+  symbols and the plain space U+0020, plus ``\\n`` in the text only; a combining mark only right after a letter,
   number or symbol, at most ``MAX_MARKS`` in a row; and never a character from ``_INVISIBLE`` (the default-ignorable
   characters those categories would admit, and the braille blank). Every
   other space, control, format, private-use and unassigned character is refused;

@@ -157,7 +157,7 @@ def test_2_gate_refuses_everything_that_is_not_a_boolean_true(env):
     assert sent == []
 
     # G1: characters the form would not show are refused before anything is asked
-    hidden = [("\U000E0041" * 43, "x"), ("pay ​me", "x"), ("a b", "x"), ("a\rb", "x"), ("ab", "x"),
+    hidden = [("\U000E0041" * 43, "x"), ("pay ​me", "x"), ("a b", "x"), ("a\rb", "x"), ("a\tb", "x"), ("ab", "x"),
               ("ok", "a\nb"), ("ok", "a\tb"), ("ok", "x‮y"), ("ok", " ")]
     # A: an allowlist, so invisible characters whose category looks harmless are refused too
     smuggled = "hi" + "".join(chr(0xFE01 + i % 14) for i in range(200))               # selectors U+FE01..FE0E after text
@@ -169,7 +169,7 @@ def test_2_gate_refuses_everything_that_is_not_a_boolean_true(env):
         out = call(sess, "outward_send", {"text": text, "to": to})
         assert out["isError"] and "requestState" not in out and "inputRequests" not in out, (text, to)
     assert "U+FE01, U+FE02" in text_of(call(sess, "outward_send", {"text": smuggled}))  # the first offending code points
-    assert ask(sess, "line one\n\tline two")["resultType"] == "input_required"        # newline and tab are fine in text
+    assert ask(sess, "line one\nline two")["resultType"] == "input_required"        # a newline is fine in text
     for fine in ("\u2764 love", "cafe\u0301", "e\u0301\u0301\u0301"):  # up to 3 marks after a base
         ask(sess, fine)
     assert ask(sess, "cafe\u0301")["inputRequests"][gate.FORM_KEY]["params"]["message"].endswith(
@@ -289,7 +289,7 @@ def test_7_every_call_is_on_the_record_and_a_failed_receipt_stops_the_send(env, 
     recs = lines(store.receipts_path)
     assert [x["type"] for x in recs] == ["call", "result"]
     assert recs[0]["tool"] == "log_work" and recs[0]["arguments"] == {"text": "a note", "kind": "note"} and recs[1]["outcome"] == "ok"
-    assert recs[0]["id"] == recs[1]["id"] and len(recs[0]["id"]) == 8 and int(recs[0]["id"], 16) >= 0   # C4: calls pair
+    assert recs[0]["id"] == recs[1]["id"] and len(recs[0]["id"]) == 32 and int(recs[0]["id"], 16) >= 0   # C4: calls pair
 
     # C4: null arguments are no arguments; a notification gets no reply, even with bad params
     assert not rpc(sess, "tools/call", {"name": "orient", "arguments": None})["result"]["isError"]
