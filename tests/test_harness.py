@@ -253,7 +253,8 @@ def test_4b_an_approval_binds_the_forms_text_and_destination_not_the_retrys_argu
     store, sent, sess = env
     first = ask(sess, "Second draft for Sam.", to="Sam")
     shown = first["inputRequests"][gate.FORM_KEY]["params"]["message"]
-    assert "Second draft for Sam." in shown and "SOMETHING ELSE" not in shown
+    assert "Second draft for Sam." in shown and 'To: "Sam"' in shown
+    assert "SOMETHING ELSE" not in shown and "the boss" not in shown
     done = call(sess, "outward_send", {"text": "SOMETHING ELSE", "to": "the boss"},
                 requestState=first["requestState"], inputResponses=answer())
     assert text_of(done).startswith("SENT") and not done["isError"]
