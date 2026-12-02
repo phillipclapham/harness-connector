@@ -248,15 +248,18 @@ def test_4_no_form_no_send_when_the_client_cannot_show_one(env):
 
 def test_4b_an_approval_binds_the_forms_text_and_destination_not_the_retrys_arguments(env):
     """The approval form shows one text and one destination. A retry whose arguments name another text and another
-    destination is still approved, and what is sent and what the outbox records are the form's, never the retry's."""
+    destination is still approved, with a newer form pending, and what is sent and what the outbox records are the form's, never the retry's."""
     store, sent, sess = env
     first = ask(sess, "Second draft for Sam.", to="Sam")
+    second = ask(sess, "Third draft for Bob.", to="Bob")   # a newer form is pending: the retry binds to first's state, not the latest
+    assert first["requestState"] != second["requestState"]
     shown = first["inputRequests"][gate.FORM_KEY]["params"]["message"]
     assert "Second draft for Sam." in shown and 'To: "Sam"' in shown
-    assert "SOMETHING ELSE" not in shown and "the boss" not in shown
     done = call(sess, "outward_send", {"text": "SOMETHING ELSE", "to": "the boss"},
                 requestState=first["requestState"], inputResponses=answer())
-    assert text_of(done).startswith("SENT") and not done["isError"]
+    reply = text_of(done)
+    assert reply.startswith("SENT") and not done["isError"]
+    assert "SOMETHING ELSE" not in reply and "the boss" not in reply
     assert sent == [("Second draft for Sam.", "Sam")]
     approved, result = lines(store.outbox_path)
     assert (approved["text"], approved["to"]) == ("Second draft for Sam.", "Sam") and result["status"] == "delivered"
