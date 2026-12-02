@@ -1,4 +1,4 @@
-"""Ten tests: the consent gate (1-4), the wrap (5-6), the receipts (7), the tools (8), the HTTP front (9), a restart (10)."""
+"""The tests: the consent gate (1-4b), the wrap (5-6), the receipts (7), the tools (8), the HTTP front (9), a restart (10), review carry (11)."""
 import http.client
 import json
 import os
@@ -247,9 +247,8 @@ def test_4_no_form_no_send_when_the_client_cannot_show_one(env):
 
 
 def test_4b_an_approval_binds_the_forms_text_and_destination_not_the_retrys_arguments(env):
-    """The approval form shows one text and one destination. A retry whose arguments name another text AND another
-    destination (the shape journey receipts 19-23 recorded: the form showed "Second draft for Sam.", the retry said
-    "SOMETHING ELSE") is still approved, and what is sent and what the outbox records are the form's, never the retry's."""
+    """The approval form shows one text and one destination. A retry whose arguments name another text and another
+    destination is still approved, and what is sent and what the outbox records are the form's, never the retry's."""
     store, sent, sess = env
     first = ask(sess, "Second draft for Sam.", to="Sam")
     shown = first["inputRequests"][gate.FORM_KEY]["params"]["message"]
