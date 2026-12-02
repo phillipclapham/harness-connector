@@ -1,6 +1,6 @@
 # harness-connector
 
-A small work harness you add to claude.ai as a custom connector. Any chat that has it knows who you are, remembers the last chat, logs what it decides, wraps up when you say so, and can't send anything outward until you approve the exact text in a form.
+A small work harness you add to claude.ai as a custom connector. Any chat that has it knows who you are, remembers the last chat, logs what it decides, wraps up when you say so, and can't send anything outward through this connector until you approve the exact text in a form. The gate covers only this connector's own `outward_send` tool, not other connectors in the same chat, and the server asks the model to call `orient` first but does not force it.
 
 It is a plain Python server on your own box, with your data in files you can read. Nothing here calls a model.
 
