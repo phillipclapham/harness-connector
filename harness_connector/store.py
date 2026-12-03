@@ -23,6 +23,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -169,12 +170,19 @@ def cut_args(value: Any, depth: int = 0) -> Any:
     if isinstance(value, (dict, list)) and depth >= MAX_ARG_DEPTH:
         return "...[cut, nested too deep]"
     if isinstance(value, dict):
-        out = {}
-        for k, v in list(value.items())[:40]:
+        out: dict[str, Any] = {}
+
+        def put(key: str, item: Any) -> None:    # two keys that cut to the same text stay two entries, never one overwriting the other
+            name, n = key, 2
+            while name in out:
+                name, n = f"{key} #{n}", n + 1
+            out[name] = item
+
+        for k, v in itertools.islice(value.items(), 40):
             key = str(k)
-            out[key if len(key) <= 80 else key[:80] + f"...[cut, {len(key)} chars]"] = cut_args(v, depth + 1)
+            put(key if len(key) <= 80 else key[:80] + f"...[cut, {len(key)} chars]", cut_args(v, depth + 1))
         if len(value) > 40:
-            out[f"...[cut, {len(value) - 40} more keys]"] = None
+            put(f"...[cut, {len(value) - 40} more keys]", None)
         return out
     if isinstance(value, list):
         kept = [cut_args(v, depth + 1) for v in value[:40]]

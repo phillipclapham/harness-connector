@@ -284,6 +284,11 @@ def test_7b_a_cut_dict_key_and_a_cut_dict_are_marked_like_a_cut_string():
     assert len(wide) == 41 and any("[cut, 5 more" in k for k in wide)
 
 
+def test_7b_two_keys_that_cut_alike_stay_two_entries():
+    cut = store_mod.cut_args({"a" * 80 + "x": 1, "a" * 80 + "y": 2, "k" * 5: 3})
+    assert len(cut) == 3 and sorted(cut.values()) == [1, 2, 3]
+
+
 def test_7c_a_list_sliced_past_40_items_is_marked():
     cut = store_mod.cut_args(list(range(45)))
     assert len(cut) == 41 and "[cut, 5 more" in cut[-1]
