@@ -1,6 +1,6 @@
 # harness-connector
 
-A small work harness you add to claude.ai as a custom connector. Any chat that has it knows who you are, remembers the last chat, logs what it decides, wraps up when you say so, and can't send anything outward through this connector until you approve the exact text in a form. The gate covers only this connector's own `outward_send` tool, not other connectors in the same chat, and the server asks the model to call `orient` first but does not force it.
+A small work harness you add to claude.ai as a custom connector. Any chat that has it can learn who you are and what the last chat left behind, log what it decides and wrap up when you say so. Nothing leaves through this connector until you approve the exact text in a form. The gate covers only this connector's own `outward_send` tool, not other connectors in the same chat. The server asks the model to call `orient` first but does not force it.
 
 It is a plain Python server on your own box, with your data in files you can read. Nothing here calls a model.
 
@@ -13,7 +13,7 @@ This is a minimal harness that lives entirely in an MCP connector: a reference y
 | `orient` | Returns your profile, the rolling memory from earlier chats, and the work log since the last wrap. The server instructions tell the chat to call it first. |
 | `log_work` | Appends one short entry: a decision, a result, an open question, a note. |
 | `wrap_begin`, `wrap_commit` | A wrap. The server hands over a packet; the chat rewrites the rolling memory from it; the server checks the result and installs it. |
-| `outward_send` | The one tool that leaves the chat. It shows you the exact text in a form. It runs only if you check the box and submit. |
+| `outward_send` | The one tool here that leaves the chat. It shows you the exact text in a form. It runs only if you check the box and submit. |
 
 It also serves the wrap procedure as an MCP skill (and as a resource, for clients that don't list skills) and your profile as a resource.
 
