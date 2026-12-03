@@ -289,6 +289,18 @@ def test_7b_two_keys_that_cut_alike_stay_two_entries():
     assert len(cut) == 3 and sorted(cut.values()) == [1, 2, 3]
 
 
+def test_7b_the_cut_boundaries_are_exact_and_the_result_receipts_detail_is_marked(env):
+    store, sent, sess = env
+    assert store_mod.cut_args({f"k{i}": i for i in range(40)}) == {f"k{i}": i for i in range(40)}
+    assert list(store_mod.cut_args({"a" * 80: 1})) == ["a" * 80]
+    assert "[cut, 81 chars]" in next(iter(store_mod.cut_args({"a" * 81: 1})))
+    call(sess, "log_work", {"text": "x" * 5000})            # refused or not, the reply text is short; force a long reply with orient on a long profile
+    store.profile_path.write_text("p" * 3000)
+    call(sess, "orient")
+    detail = [x for x in lines(store.receipts_path) if x["type"] == "result"][-1]["detail"]
+    assert len(detail) > 120 and detail.endswith(" chars]") and "...[cut, " in detail
+
+
 def test_7c_a_list_sliced_past_40_items_is_marked():
     cut = store_mod.cut_args(list(range(45)))
     assert len(cut) == 41 and "[cut, 5 more" in cut[-1]

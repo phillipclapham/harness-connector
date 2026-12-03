@@ -397,7 +397,8 @@ class HarnessSession:
         detail = ""
         content = result.get("content")
         if isinstance(content, list) and content and isinstance(content[0], dict):
-            detail = str(content[0].get("text", ""))[:120]
+            full = str(content[0].get("text", ""))
+            detail = full if len(full) <= 120 else full[:120] + f"...[cut, {len(full)} chars]"
         try:
             with self.lock:
                 self.store.receipt({"type": "result", "id": call_id, "tool": name, "connector": connector,
