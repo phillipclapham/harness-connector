@@ -1,6 +1,6 @@
 # harness-connector
 
-A small work harness you add to claude.ai as a custom connector. Any chat that has it can learn who you are, what earlier wraps saved and what has been logged since the last wrap, log what it decides, and wrap up when you say so. Nothing can be sent outward through this connector until you approve the exact text in a form. The gate covers only this connector's own `outward_send` tool, not other connectors in the same chat. The server asks the model to call `orient` first but does not force it.
+A small work harness you add to claude.ai as a custom connector. Any chat that has it can learn who you are, what earlier wraps saved and the recent work logged since the last wrap, log what it decides, and wrap up when you say so. Nothing can be sent outward through this connector until you approve the exact text in a form. The gate covers only this connector's own `outward_send` tool, not other connectors in the same chat. The server asks the model to call `orient` first but does not force it.
 
 It is a plain Python server on your own box, with your data in files you can read. Nothing here calls a model.
 
@@ -17,7 +17,7 @@ This is a minimal harness that lives entirely in an MCP connector: a reference y
 
 It also serves the wrap procedure as an MCP skill (and as a resource, for clients that don't list skills) and your profile as a resource.
 
-Every call to one of the five tools is written to `receipts.jsonl` with its arguments (a long value is cut, and marked), before the tool runs. If that write fails, the tool doesn't run.
+Every call to one of the five tools is written to `receipts.jsonl` with its arguments (a long string is cut, and marked), before the tool runs. If that write fails, the tool doesn't run.
 
 ## What we measured
 
@@ -33,7 +33,7 @@ One detail worth knowing: the client that made the tool calls identified itself 
 
 A wrap normally wants a fresh context: a second model call that sees only the old memory and the new log. Without sampling the server can't make that call, so the chat does the rewrite itself.
 
-`wrap_begin` returns a packet: the current rolling memory, the log entries since the last wrap (if they don't all fit, the packet says so and the newest wait for a second wrap), a character cap, a `base` hash and a `through` number. The `base` (an HMAC-SHA256 under a key derived from the server's signing key) covers both the whole `rolling.md` file (including any part past what the packet shows) and `through`. The wrap skill tells the chat to write the new memory from that packet only. `wrap_commit` then refuses a stale `base` or a `through` other than the packet's (so entries the packet never showed can't be marked folded), an over-cap text, or a `through` outside the log. The cap is measured on the text as stored: trailing newlines are stripped and exactly one is put back, and that one counts. It keeps the previous version as `rolling.prev.md`. Entries logged while the wrap was running stay unwrapped for the next one.
+`wrap_begin` returns a packet: the current rolling memory, the log entries since the last wrap (if they don't all fit, the packet says so and the newest wait for a later wrap), a character cap, a `base` hash and a `through` number. The `base` (an HMAC-SHA256 under a key derived from the server's signing key) covers both the whole `rolling.md` file (including any part past what the packet shows) and `through`. The wrap skill tells the chat to write the new memory from that packet only. `wrap_commit` then refuses a stale `base` or a `through` other than the packet's (so entries the packet never showed can't be marked folded), an over-cap text, or a `through` outside the log. The cap is measured on the text as stored: trailing newlines are stripped and exactly one is put back, and that one counts. It keeps the previous version as `rolling.prev.md`. Entries logged while the wrap was running stay unwrapped for the next one.
 
 A commit writes three files in order: `rolling.prev.md`, then `rolling.md`, then the marker in `state.json`. A crash between the rolling write and the marker write leaves the new memory in place with the marker not advanced, so the next packet holds the same entries in both places, folded into the rolling memory and again in the log; the chat should treat a log line the rolling memory already says as folded. `rolling.prev.md` holds what the most recent commit replaced. A crash after it was written and before `rolling.md` was replaced leaves it a copy of `rolling.md`, and the version before that is gone.
 
