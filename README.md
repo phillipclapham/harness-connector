@@ -17,7 +17,7 @@ This is a minimal harness that lives entirely in an MCP connector: a reference y
 
 It also serves the wrap procedure as an MCP skill (and as a resource, for clients that don't list skills) and your profile as a resource.
 
-Every call to one of the five tools is written to `receipts.jsonl` with its arguments (a long string is cut, and marked), before the tool runs. If that write fails, the tool doesn't run.
+Every call to one of the five tools is written to `receipts.jsonl` with its arguments (a long string or dict key is cut, a list or dict past 40 entries is sliced, and each cut is marked), before the tool runs. If that write fails, the tool doesn't run.
 
 ## What we measured
 
@@ -111,6 +111,7 @@ Receipts hold whatever text the chats passed in. They're yours and 0600; protect
 - The HTTP front is anneal-memory's `remote` module: this subclasses the package's HTTP handler to record each request's `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers and to send a header-mismatch reply as HTTP 400 (it overrides the handler's private `_send`) (the session refuses a modern request whose header is missing or differs from its `_meta` version, as the 2026-07-28 spec requires) and patches one list at runtime, its supported protocol versions. That module isn't in its frozen public surface, so the dependency is pinned to `>=4.0.2,<4.1`. A new minor of anneal-memory needs a re-check before you move the pin.
 - A missing or mismatched `MCP-Protocol-Version` header on a modern request is answered as a JSON-RPC error (-32022) inside HTTP 200, because the package's handler sends the reply. The 2026-07-28 spec says HTTP 400; claude.ai accepted 200 for JSON-RPC errors in our measurements.
 - One user, one box. Bearer tokens and one-user OAuth; no accounts, no multi-tenant anything. Hosting other people's data is a separate question this doesn't answer.
+- The consent form is only as strong as the token. Whoever holds the bearer token can drive their own client to approve the `outward_send` form themselves. We accept that under the one-user threat model: the form guards against a chat sending text you didn't see, not against you.
 - The older protocol era is served (initialize handshake, tools, resources) so existing clients connect, but this server has no form flow for it, so `outward_send` refuses there.
 - The wrap isn't a fresh-context rewrite. See above.
 - `consumed.jsonl` and `worklog.jsonl` are re-read in full (every answer to a form reads the first; every `log_work`, `orient` and wrap call reads the second), so they slow down as they grow. That's fine for one person. Prune `consumed.jsonl` by hand after the forms in it have expired (`STATE_TTL_S` in `gate.py`).

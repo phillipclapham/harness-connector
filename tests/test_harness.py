@@ -266,6 +266,30 @@ def test_4b_an_approval_binds_the_forms_text_and_destination_not_the_retrys_argu
     assert "SOMETHING ELSE" not in store.outbox_path.read_text() and "the boss" not in store.outbox_path.read_text()
 
 
+def test_4c_a_retry_that_omits_its_arguments_still_sends_only_the_forms_own_text(env):
+    """A retry with no `to` and no `text` while a newer form is pending binds to the approved form's state: the newer form's text never reaches the outbox."""
+    store, sent, sess = env
+    first = ask(sess, "Second draft for Sam.", to="Sam")
+    ask(sess, "Third draft for Bob.", to="Bob")
+    done = call(sess, "outward_send", {}, requestState=first["requestState"], inputResponses=answer())
+    assert text_of(done).startswith("SENT") and not done["isError"]
+    assert sent == [("Second draft for Sam.", "Sam")]
+    assert "Third draft for Bob." not in store.outbox_path.read_text() and "Bob" not in store.outbox_path.read_text()
+
+
+def test_7b_a_cut_dict_key_and_a_cut_dict_are_marked_like_a_cut_string():
+    cut = store_mod.cut_args({"k" * 100: 1})
+    assert len(cut) == 1 and "[cut, 100 chars]" in next(iter(cut))
+    wide = store_mod.cut_args({f"k{i}": i for i in range(45)})
+    assert len(wide) == 41 and any("[cut, 5 more" in k for k in wide)
+
+
+def test_7c_a_list_sliced_past_40_items_is_marked():
+    cut = store_mod.cut_args(list(range(45)))
+    assert len(cut) == 41 and "[cut, 5 more" in cut[-1]
+    assert store_mod.cut_args(list(range(40))) == list(range(40))
+
+
 def test_5_wrap_commit_checks_base_cap_and_the_log_range(env):
     store, sent, sess = env
     call(sess, "log_work", {"text": "decided X", "kind": "decision"})

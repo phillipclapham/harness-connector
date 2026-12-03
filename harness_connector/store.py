@@ -162,16 +162,25 @@ def append_line(path: Path, record: dict[str, Any]) -> None:
 
 
 def cut_args(value: Any, depth: int = 0) -> Any:
-    """A receipt's copy of a tool's arguments: strings cut at ARG_CHARS with the cut marked, containers walked down to
+    """A receipt's copy of a tool's arguments: strings and dict keys cut (at ARG_CHARS and 80 characters) and containers past 40 entries sliced, each cut marked, containers walked down to
     MAX_ARG_DEPTH levels (a container below that is replaced by a marker, so deep nesting cannot exhaust the stack)."""
     if isinstance(value, str):
         return value if len(value) <= ARG_CHARS else value[:ARG_CHARS] + f"...[cut, {len(value)} chars]"
     if isinstance(value, (dict, list)) and depth >= MAX_ARG_DEPTH:
         return "...[cut, nested too deep]"
     if isinstance(value, dict):
-        return {str(k)[:80]: cut_args(v, depth + 1) for k, v in list(value.items())[:40]}
+        out = {}
+        for k, v in list(value.items())[:40]:
+            key = str(k)
+            out[key if len(key) <= 80 else key[:80] + f"...[cut, {len(key)} chars]"] = cut_args(v, depth + 1)
+        if len(value) > 40:
+            out[f"...[cut, {len(value) - 40} more keys]"] = None
+        return out
     if isinstance(value, list):
-        return [cut_args(v, depth + 1) for v in value[:40]]
+        kept = [cut_args(v, depth + 1) for v in value[:40]]
+        if len(value) > 40:
+            kept.append(f"...[cut, {len(value) - 40} more items]")
+        return kept
     return value
 
 
