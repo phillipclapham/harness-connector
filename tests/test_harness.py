@@ -1,4 +1,4 @@
-"""The tests: the consent gate (1-4b), the wrap (5-6), the receipts (7), the tools (8), the HTTP front (9), a restart (10), review carry (11)."""
+"""The tests, by area: the consent gate, the wrap, the receipts, the tools, the HTTP front, a restart, and review carry."""
 import http.client
 import json
 import os
