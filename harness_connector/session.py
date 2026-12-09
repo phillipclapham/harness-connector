@@ -57,7 +57,8 @@ SKILL_URI = f"skill://{SKILL_NAME}/SKILL.md"
 PROFILE_URI = "harness://profile"
 SKILL_TEXT = resources.files(__package__).joinpath("wrap_skill.md").read_text(encoding="utf-8")
 SKILL_BYTES = SKILL_TEXT.encode("utf-8")
-SKILL_DESCRIPTION = next(line.split(":", 1)[1].strip() for line in SKILL_TEXT.splitlines() if line.startswith("description:"))
+SKILL_DESCRIPTION = next(line.split(":", 1)[1].strip() for line in SKILL_TEXT.split("---", 2)[1].splitlines()
+                         if line.startswith("description:"))      # only the opening frontmatter block; a missing line stops the import
 SKILL_ENTRY = {
     "uri": SKILL_URI,
     "frontmatter": {"name": SKILL_NAME, "description": SKILL_DESCRIPTION},
@@ -82,7 +83,7 @@ _WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": Fal
 TOOL_DEFS: dict[str, dict[str, Any]] = {
     "orient": {
         "name": "orient",
-        "description": "Call this first in a new chat. Returns the user's profile, the rolling memory and the recent work log.",
+        "description": "Call this first in a new chat.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": _READ},
     "log_work": {
         "name": "log_work",
@@ -93,7 +94,7 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
         "annotations": _WRITE},
     "wrap_begin": {
         "name": "wrap_begin",
-        "description": "First step of a wrap: returns the packet to rewrite the rolling memory from.",
+        "description": "First step of a wrap (the user says wrap, consolidate or close out): returns the packet to rewrite the rolling memory from.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": _READ},
     "wrap_commit": {
         "name": "wrap_commit",

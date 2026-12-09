@@ -461,9 +461,14 @@ def test_8b_a_profile_still_the_shipped_example_is_not_served_as_the_users(tmp_p
     out = text_of(call(sess, "orient"))
     assert "profile not set up" in out and "How to work with" not in out and "<your name>" not in out
     assert "profile not set up" in rpc(sess, "resources/read", {"uri": "harness://profile"})["result"]["contents"][0]["text"]
+    (data / "profile.md").write_bytes((data / "profile.md").read_bytes().replace(b"\n", b"\r\n"))      # a CRLF copy of the example is still the example
+    assert "profile not set up" in text_of(call(sess, "orient"))
     (data / "profile.md").write_text("# How to work with Test\n\nLead with the answer.\n")
     out = text_of(call(sess, "orient"))
     assert "profile not set up" not in out and "Lead with the answer." in out
+    # the skill listing is the wrap_skill.md frontmatter, and the packet tells the chat what to do next
+    assert rpc(sess, "skills/list")["result"]["skills"][0]["frontmatter"]["description"].startswith("Wrap up a work session.")
+    assert "wrap_commit" in text_of(call(sess, "wrap_begin")) and "log_work" in text_of(call(sess, "wrap_begin"))
 
 
 def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):

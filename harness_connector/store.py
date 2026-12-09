@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_PROFILE_BYTES = 32 * 1024
+EXAMPLE_PROFILE = resources.files(__package__).joinpath("profile.example.md").read_bytes()    # read once: a missing file fails at start
 DEFAULT_ROLLING_CAP = 6000
 MIN_ROLLING_CAP = 200     # smaller caps are refused at the command line: a wrap needs room for a few lines
 ROLLING_READ_FACTOR = 8   # rolling.md is read up to this many bytes per character of the cap (UTF-8 needs at most 4)
@@ -221,7 +222,7 @@ class Store:
             return "(no profile.md in the data directory yet: the operator writes one; run `harness-connector init`, which seeds an example)\n"
         except OSError as e:
             return f"(profile.md could not be read: {e.strerror or type(e).__name__}; the operator should check the file)\n"
-        if raw == resources.files(__package__).joinpath("profile.example.md").read_bytes():
+        if raw.replace(b"\r\n", b"\n") == EXAMPLE_PROFILE:
             return "(profile not set up: the operator should edit profile.md; it still holds the shipped example)\n"
         return raw.decode("utf-8", errors="replace")
 
