@@ -32,6 +32,7 @@ class Sent(list):
 def env(tmp_path):
     data = tmp_path / "data"
     init_data_dir(data)
+    (data / "profile.md").write_text("# How to work with Test\n\nLead with the answer.\n")     # an edited profile, not the shipped example
     sent = Sent()
     return Store(data, rolling_cap=500), sent, HarnessSession(Store(data, rolling_cap=500), sent)
 
@@ -453,6 +454,18 @@ def test_8_orient_serves_profile_rolling_and_log_and_log_work_validates(env):
         assert call(sess, "log_work", {"text": "x"})["isError"], bad
 
 
+def test_8b_a_profile_still_the_shipped_example_is_not_served_as_the_users(tmp_path):
+    data = tmp_path / "data"
+    init_data_dir(data)
+    sess = HarnessSession(Store(data, rolling_cap=500), Sent())
+    out = text_of(call(sess, "orient"))
+    assert "profile not set up" in out and "How to work with" not in out and "<your name>" not in out
+    assert "profile not set up" in rpc(sess, "resources/read", {"uri": "harness://profile"})["result"]["contents"][0]["text"]
+    (data / "profile.md").write_text("# How to work with Test\n\nLead with the answer.\n")
+    out = text_of(call(sess, "orient"))
+    assert "profile not set up" not in out and "Lead with the answer." in out
+
+
 def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):
     data = tmp_path / "d"
     init_data_dir(data)
@@ -520,7 +533,7 @@ def test_9_the_http_front_serves_both_eras_and_demands_a_token(tmp_path):
         skills = post("skills/list")["skills"]
         assert [s["frontmatter"]["name"] for s in skills] == ["wrap"]
         assert "wrap_begin" in post("resources/read", {"uri": skills[0]["uri"]})["contents"][0]["text"]
-        assert "How to work with" in post("resources/read", {"uri": "harness://profile"})["contents"][0]["text"]
+        assert "profile not set up" in post("resources/read", {"uri": "harness://profile"})["contents"][0]["text"]
         assert len(post("tools/list")["tools"]) == 5
         init = post("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}, modern=False)
         assert init["serverInfo"]["name"] == "harness-connector" and init["protocolVersion"] == "2025-06-18"

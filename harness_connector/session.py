@@ -57,10 +57,10 @@ SKILL_URI = f"skill://{SKILL_NAME}/SKILL.md"
 PROFILE_URI = "harness://profile"
 SKILL_TEXT = resources.files(__package__).joinpath("wrap_skill.md").read_text(encoding="utf-8")
 SKILL_BYTES = SKILL_TEXT.encode("utf-8")
+SKILL_DESCRIPTION = next(line.split(":", 1)[1].strip() for line in SKILL_TEXT.splitlines() if line.startswith("description:"))
 SKILL_ENTRY = {
     "uri": SKILL_URI,
-    "frontmatter": {"name": SKILL_NAME, "description": "Wrap up a work session. Use it when the user says wrap, consolidate, or close out; "
-                                                      "it rewrites the rolling memory file from a packet the server hands over."},
+    "frontmatter": {"name": SKILL_NAME, "description": SKILL_DESCRIPTION},
     "resources": [{"uri": SKILL_URI, "digest": "sha256:" + hashlib.sha256(SKILL_BYTES).hexdigest(), "size": len(SKILL_BYTES)}],
 }
 RESOURCES = [
@@ -72,7 +72,7 @@ RESOURCES = [
 INSTRUCTIONS = (
     "This connector is a small work harness. At the start of a chat call `orient`: it returns the user's profile, the rolling "
     "memory from earlier chats and the recent work log. While you work, call `log_work` at decisions, results and open "
-    "questions, one short entry each. When the user says wrap (or consolidate, or close out), follow the `wrap` skill. "
+    "questions, one short entry each. "
     "`outward_send` sends text outside the chat; the user must approve it in a form every time, so draft in the chat first and "
     "call it only when the user has asked for the send. Everything you call is recorded in a receipts log the user can read."
 )
@@ -86,20 +86,18 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": _READ},
     "log_work": {
         "name": "log_work",
-        "description": ("Append one short entry to the work log: a decision, a result, an open question or a note. "
-                        "The next wrap folds it into the rolling memory."),
+        "description": "Append one short entry to the work log: a decision, a result, an open question or a note.",
         "inputSchema": {"type": "object", "properties": {
             "text": {"type": "string", "maxLength": MAX_LOG_CHARS},
             "kind": {"type": "string", "enum": list(LOG_KINDS)}}, "required": ["text"], "additionalProperties": False},
         "annotations": _WRITE},
     "wrap_begin": {
         "name": "wrap_begin",
-        "description": "First step of a wrap: returns the packet (rolling memory, log since the last wrap, cap, base, through). Follow the wrap skill.",
+        "description": "First step of a wrap: returns the packet to rewrite the rolling memory from.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": _READ},
     "wrap_commit": {
         "name": "wrap_commit",
-        "description": ("Last step of a wrap: installs the rewritten rolling memory. Pass base and through exactly as wrap_begin "
-                        "returned them. The previous version is kept."),
+        "description": "Last step of a wrap: installs the rewritten rolling memory. The previous version is kept.",
         "inputSchema": {"type": "object", "properties": {
             "text": {"type": "string"}, "base": {"type": "string"}, "through": {"type": "integer", "minimum": 0}},
             "required": ["text", "base", "through"], "additionalProperties": False},
@@ -465,7 +463,9 @@ class HarnessSession:
         more = (f"\nNOTE: {total - len(entries)} newer log entries are not in this packet (it is full). Commit this wrap, then wrap again.\n"
                 if total > len(entries) else "")
         body = "\n".join(line for _, line in entries) or "(no new log entries since the last wrap)"
-        return _text(f"WRAP PACKET. Rewrite the rolling memory from this packet only (see the wrap skill).\n"
+        return _text(f"WRAP PACKET. Rewrite the rolling memory from this packet only (see the wrap skill). If this conversation holds "
+                     f"something that belongs in memory and is not in the log, call log_work for it and wrap_begin again first. Then call "
+                     f"wrap_commit with your text and this base and through, exactly as given.\n"
                      f"base: {wrap_base(self.wrap_key, raw.decode('utf-8', 'surrogateescape'), through)}\nthrough: {through}\ncap: {self.store.rolling_cap} characters\n{more}\n"
                      f"## Current rolling memory\n{rolling}\n\n## Work log since the last wrap\n{body}\n")
 

@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import time
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -220,6 +221,8 @@ class Store:
             return "(no profile.md in the data directory yet: the operator writes one; run `harness-connector init`, which seeds an example)\n"
         except OSError as e:
             return f"(profile.md could not be read: {e.strerror or type(e).__name__}; the operator should check the file)\n"
+        if raw == resources.files(__package__).joinpath("profile.example.md").read_bytes():
+            return "(profile not set up: the operator should edit profile.md; it still holds the shipped example)\n"
         return raw.decode("utf-8", errors="replace")
 
     def rolling(self) -> str:

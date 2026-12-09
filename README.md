@@ -68,7 +68,7 @@ pip install git+https://github.com/phillipclapham/harness-connector   # brings i
 harness-connector init --data ~/harness-data
 ```
 
-Edit `~/harness-data/profile.md`, which `init` seeded with an example of the shape: who you are and how you want to be answered. Keep it to things you're happy for every chat to read.
+Edit `~/harness-data/profile.md`, which `init` seeded with an example of the shape: who you are and how you want to be answered. Keep it to things you're happy for every chat to read. Until you edit it, the chat is told the profile isn't set up instead of being served the example.
 
 Make a token (the connector's sign-in uses it) and start the server:
 
