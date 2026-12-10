@@ -454,6 +454,14 @@ def test_8_orient_serves_profile_rolling_and_log_and_log_work_validates(env):
         assert call(sess, "log_work", {"text": "x"})["isError"], bad
 
 
+def test_8c_a_crlf_install_still_recognises_its_own_seed(tmp_path, monkeypatch):
+    from harness_connector import store as store_module
+    crlf = store_module.EXAMPLE_PROFILE.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")      # what a CRLF checkout ships and seeds
+    monkeypatch.setattr(store_module, "EXAMPLE_PROFILE", crlf)
+    (tmp_path / "profile.md").write_bytes(crlf)
+    assert "profile not set up" in Store(tmp_path, rolling_cap=500).profile()
+
+
 def test_8b_a_profile_still_the_shipped_example_is_not_served_as_the_users(tmp_path):
     data = tmp_path / "data"
     init_data_dir(data)
@@ -461,7 +469,7 @@ def test_8b_a_profile_still_the_shipped_example_is_not_served_as_the_users(tmp_p
     out = text_of(call(sess, "orient"))
     assert "profile not set up" in out and "How to work with" not in out and "<your name>" not in out
     assert "profile not set up" in rpc(sess, "resources/read", {"uri": "harness://profile"})["result"]["contents"][0]["text"]
-    (data / "profile.md").write_bytes((data / "profile.md").read_bytes().replace(b"\n", b"\r\n"))      # a CRLF copy of the example is still the example
+    (data / "profile.md").write_bytes((data / "profile.md").read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))      # a CRLF copy of the example is still the example
     assert "profile not set up" in text_of(call(sess, "orient"))
     (data / "profile.md").write_text("# How to work with Test\n\nLead with the answer.\n")
     out = text_of(call(sess, "orient"))

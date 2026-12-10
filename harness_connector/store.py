@@ -222,7 +222,7 @@ class Store:
             return "(no profile.md in the data directory yet: the operator writes one; run `harness-connector init`, which seeds an example)\n"
         except OSError as e:
             return f"(profile.md could not be read: {e.strerror or type(e).__name__}; the operator should check the file)\n"
-        if raw.replace(b"\r\n", b"\n") == EXAMPLE_PROFILE:
+        if raw.replace(b"\r\n", b"\n") == EXAMPLE_PROFILE.replace(b"\r\n", b"\n"):     # either side may be a CRLF checkout
             return "(profile not set up: the operator should edit profile.md; it still holds the shipped example)\n"
         return raw.decode("utf-8", errors="replace")
 
