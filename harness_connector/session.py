@@ -448,6 +448,8 @@ class HarnessSession:
         return _text(f"Logged as entry {seq}.")
 
     def _tool_wrap_begin(self, args: dict[str, Any], params: dict[str, Any], caps: dict[str, Any], connector: str | None) -> dict[str, Any]:
+        st = self.store.state()     # read first: a commit or an undo after this read makes the base stale, never wrong
+        last = st["last_wrap_seq"]
         raw, problem = self._rolling_for_wrap()
         if problem:
             return problem
@@ -460,14 +462,14 @@ class HarnessSession:
             entries.append((e["seq"], line))
             used += len(line)
         total = len(self.store.since_wrap())
-        through = entries[-1][0] if entries else self.store.state()["last_wrap_seq"]
+        through = entries[-1][0] if entries else last
         more = (f"\nNOTE: {total - len(entries)} newer log entries are not in this packet (it is full). Commit this wrap, then wrap again.\n"
                 if total > len(entries) else "")
         body = "\n".join(line for _, line in entries) or "(no new log entries since the last wrap)"
         return _text(f"WRAP PACKET. Rewrite the rolling memory from this packet only (see the wrap skill). If this conversation holds "
                      f"something that belongs in memory and is not in the log, call log_work for it and wrap_begin again first. Then call "
                      f"wrap_commit with your text and this base and through, exactly as given.\n"
-                     f"base: {wrap_base(self.wrap_key, raw.decode('utf-8', 'surrogateescape'), through)}\nthrough: {through}\ncap: {self.store.rolling_cap} characters\n{more}\n"
+                     f"base: {wrap_base(self.wrap_key, raw.decode('utf-8', 'surrogateescape'), through, last, st['rev'])}\nthrough: {through}\ncap: {self.store.rolling_cap} characters\n{more}\n"
                      f"## Current rolling memory\n{rolling}\n\n## Work log since the last wrap\n{body}\n")
 
     def _rolling_for_wrap(self) -> tuple[bytes, dict[str, Any] | None]:
@@ -493,21 +495,24 @@ class HarnessSession:
         if len(stored) > self.store.rolling_cap:
             return _text(f"REFUSED: {len(stored)} characters as stored (one closing newline included) is over the "
                          f"{self.store.rolling_cap} cap. Shorten it and commit again.", error=True)
-        last, top = self.store.state()["last_wrap_seq"], self.store.top_seq()
+        st = self.store.state()
+        last, top = st["last_wrap_seq"], self.store.top_seq()
         if through < last or through > top:
-            return _text(f"REFUSED: through={through} is outside the log (last wrap {last}, last entry {top}).", error=True)
+            return _text(f"REFUSED: through={through} is outside the log (last wrap {last}, last entry {top})."
+                         + (" Another wrap may have run since wrap_begin: call wrap_begin again and rewrite from the new "
+                            "packet." if through < last else ""), error=True)
         raw, problem = self._rolling_for_wrap()
         if problem:
             return problem
-        want = wrap_base(self.wrap_key, raw.decode("utf-8", "surrogateescape"), through)
+        want = wrap_base(self.wrap_key, raw.decode("utf-8", "surrogateescape"), through, last, st["rev"])
         if not hmac.compare_digest(base.encode("utf-8", "surrogatepass"), want.encode("ascii")):
             return _text("REFUSED: base does not match the current rolling memory with this through (the memory changed since "
-                         "wrap_begin, or through is not the one it gave). Call wrap_begin again and rewrite from the new packet.", error=True)
+                         "wrap_begin, an undo or another wrap ran since, or through is not the one it gave). Call wrap_begin again and rewrite from the new packet.", error=True)
         try:
-            self.store.commit_wrap(text, through, raw)
+            self.store.commit_wrap(text, through, raw, last, st["rev"])
         except RollingChanged:
-            return _text("REFUSED: rolling.md changed after wrap_begin read it, so it was not replaced. Call wrap_begin again and "
-                         "rewrite from the new packet.", error=True)
+            return _text("REFUSED: rolling.md or the wrap marker changed after wrap_begin read them (an edit, another wrap or an "
+                         "undo), so rolling.md was not replaced. Call wrap_begin again and rewrite from the new packet.", error=True)
         except (OSError, ValueError) as e:
             logger.error("wrap_commit failed part-way: %s", e)
             return _text(f"REFUSED: the wrap did not finish ({type(e).__name__}). rolling.md may or may not have been replaced "

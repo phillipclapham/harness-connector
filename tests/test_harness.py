@@ -314,12 +314,12 @@ def test_5_wrap_commit_checks_base_cap_and_the_log_range(env):
     packet = text_of(call(sess, "wrap_begin"))
     base = packet.split("base: ")[1].split("\n")[0]
     through = int(packet.split("through: ")[1].split("\n")[0])
-    assert through == 1 and "decided X" in packet and base == wrap_base(sess.wrap_key, store.rolling(), 1)
+    assert through == 1 and "decided X" in packet and base == wrap_base(sess.wrap_key, store.rolling(), 1, 0, 0)
     assert base != sha(store.rolling() + "\0" + "1")                                                             # G: keyed, not a bare hash
     assert call(sess, "wrap_commit", {"text": "new", "base": "0" * 64, "through": through})["isError"]            # stale base
     assert call(sess, "wrap_commit", {"text": "z" * 501, "base": base, "through": through})["isError"]           # over the cap
     assert call(sess, "wrap_commit", {"text": "z" * 500, "base": base, "through": through})["isError"]           # G: cap+1 once stored
-    beyond = call(sess, "wrap_commit", {"text": "new", "base": wrap_base(sess.wrap_key, store.rolling(), 99), "through": 99})
+    beyond = call(sess, "wrap_commit", {"text": "new", "base": wrap_base(sess.wrap_key, store.rolling(), 99, 0, 0), "through": 99})
     assert beyond["isError"] and "outside the log" in text_of(beyond)                                             # beyond the log
     assert call(sess, "wrap_commit", {"text": "new", "base": base, "through": 0})["isError"]                     # not the packet's through
     assert call(sess, "wrap_commit", {"text": "  ", "base": base, "through": through})["isError"]
@@ -666,7 +666,7 @@ def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, mo
     assert rpc(routed, "tools/call", orient)["error"]["code"] == -32020
     # one stored key, three purposes: a form's MAC is not a wrap's base and the other way round
     assert len({sess.key, sess.form_key, sess.wrap_key}) == 3
-    assert wrap_base(sess.form_key, "x", 1) != wrap_base(sess.wrap_key, "x", 1)
+    assert wrap_base(sess.form_key, "x", 1, 0, 0) != wrap_base(sess.wrap_key, "x", 1, 0, 0)
     # a wrap whose rolling.md was edited after the packet is refused and the edit stays
     call(sess, "log_work", {"text": "decided X"})
     packet = text_of(call(sess, "wrap_begin"))
@@ -680,9 +680,10 @@ def test_11_review_carry_routing_headers_subkeys_wrap_race_408(env, tmp_path, mo
             return orig()
         return b"operator edit\n"
     monkeypatch.setattr(sess.store, "rolling_bytes", flip)
-    out = call(sess, "wrap_commit", {"text": "new memory", "base": wrap_base(sess.wrap_key, store.rolling(), 1), "through": 1})
+    out = call(sess, "wrap_commit", {"text": "new memory", "base": wrap_base(sess.wrap_key, store.rolling(), 1, 0, 0), "through": 1})
     assert out["isError"] and "changed after wrap_begin" in text_of(out) and "was not replaced" in text_of(out)
     assert sess.store.state()["last_wrap_seq"] == 0 and "new memory" not in sess.store.rolling_path.read_text()
+    assert not sess.store.prev_path.exists()                     # refused before anything was written, .prev included
     # a webhook that answers 408 may have read the message: unknown, not "not sent"; another 4xx is a refusal
     from harness_connector import session as sm
     class Op:

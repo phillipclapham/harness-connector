@@ -1,4 +1,4 @@
-"""The HTTP server and the command line: ``harness-connector init`` and ``harness-connector serve``.
+"""The HTTP server and the command line: ``harness-connector init``, ``serve``, ``check`` and ``undo``.
 
 The HTTP front is anneal-memory's own remote handler (bearer tokens, the one-user OAuth sign-in claude.ai needs, body and
 reply limits, request timeouts, its own request log lines). This process changes one thing in its own copy of that module:
@@ -21,8 +21,9 @@ from typing import Any
 from anneal_memory import remote as r
 from anneal_memory.remote_oauth import OAuth
 
+from . import check as check_mod
 from .session import HEADER_MISMATCH, MODERN, HarnessSession, webhook_sender
-from .store import DEFAULT_ROLLING_CAP, EMPTY_ROLLING, MIN_ROLLING_CAP, Store, install_file
+from .store import DEFAULT_ROLLING_CAP, EMPTY_ROLLING, MIN_ROLLING_CAP, NothingToUndo, RollingChanged, Store, install_file
 
 logger = logging.getLogger("harness-connector")
 
@@ -50,6 +51,39 @@ def _rolling_cap(value: str) -> int:
     if cap < MIN_ROLLING_CAP:       # below this a wrap could not store even a short note
         raise argparse.ArgumentTypeError(f"must be at least {MIN_ROLLING_CAP}")
     return cap
+
+
+def undo_data_dir(data: Path) -> tuple[int, str]:
+    """(exit code, plain text) for ``harness-connector undo``: 0 done, 1 nothing to undo or refused (nothing changed, or as
+    said), 2 data that cannot be read or written."""
+    if not data.is_dir():
+        return 2, f"error: {data} is not a directory. Nothing changed.\n"
+    try:
+        done = Store(data).undo()
+    except NothingToUndo as e:
+        return 1, f"Nothing undone: {e}. Nothing changed.\n"
+    except RollingChanged:
+        return 1, ("Not undone: rolling.md changed while the undo ran (an edit by hand?), so it was left as it is and the wrap "
+                   "marker did not move. A copy of what it held before the edit may now be in history/. Run undo again if you "
+                   "still mean it.\n")
+    except ValueError as e:
+        return 2, f"error: {e}. Nothing changed.\n"
+    except OSError as e:
+        return 2, (f"error: {e.strerror or type(e).__name__}{' (' + Path(e.filename).name + ')' if e.filename else ''}. The undo may "
+                   "have stopped part-way; run `harness-connector check` and look at history/.\n")
+    e, undone, entries = done["restored"], done["undone"], done["entries"]
+    lines = [f"Undone. rolling.md now holds the version the wrap of {e.when} replaced (taken out of history/, since it is "
+             "rolling.md again)."]
+    lines.append(f"The version it replaced is kept as history/{undone.path.name}." if undone else
+                 "There was no rolling.md to keep.")
+    if done["after"] > done["before"]:
+        seqs = ", ".join(str(r["seq"]) for r in entries) or "none readable in worklog.jsonl"
+        lines.append(f"The wrap marker moved back from log entry {done['after']} to {done['before']}: the entries that wrap folded in "
+                     f"wait for the next wrap again ({len(entries)}: {seqs}).")
+    else:
+        lines.append("That wrap folded in no log entries, so the wrap marker did not move.")
+    lines.append("rolling.prev.md is unchanged. A wrap that began before this undo will be refused at commit; begin it again.")
+    return 0, "\n".join(lines) + "\n"
 
 
 def make_harness_server(data: Path, tokens_path: str | Path, host: str, port: int, oauth_issuer: str | None,
@@ -111,6 +145,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--webhook-url", default=os.environ.get("HARNESS_WEBHOOK_URL"),
                    help="an https URL the approved outward_send POSTs to; without it the send is recorded in outbox.jsonl only")
     s.add_argument("--rolling-cap", type=_rolling_cap, default=DEFAULT_ROLLING_CAP, help="characters the rolling memory may hold")
+    c = sub.add_parser("check", help="read only: when the last wrap ran, what waits, what the last wrap dropped")
+    c.add_argument("--data", required=True)
+    c.add_argument("--max-age-hours", type=float, default=36.0,
+                   help="exit 1 when the oldest log entry waiting for a wrap is older than this (default 36)")
+    u = sub.add_parser("undo", help="put back the version of rolling.md the last wrap replaced")
+    u.add_argument("--data", required=True)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(message)s")
     data = Path(a.data)
@@ -118,6 +158,10 @@ def main(argv: list[str] | None = None) -> int:
         made = init_data_dir(data)
         print("created: " + (", ".join(made) if made else "nothing (already set up)"))
         return 0
+    if a.cmd in ("check", "undo"):
+        code, text = check_mod.report(data, a.max_age_hours) if a.cmd == "check" else undo_data_dir(data)
+        sys.stdout.write(text)
+        return code
     if not data.is_dir():
         print(f"error: {data} does not exist; run `harness-connector init --data {data}` first", file=sys.stderr)
         return 2

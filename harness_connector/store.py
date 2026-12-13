@@ -3,7 +3,10 @@
     profile.md        who the user is and how to work with them (the operator writes it; ``init`` seeds an example)
     rolling.md        the rolling memory, rewritten at each wrap (rolling.prev.md keeps the version before)
     worklog.jsonl     what the chats logged, one JSON line each, with an ever-increasing seq
-    state.json        {"last_wrap_seq": n}: the log entries up to n are folded into rolling.md
+    state.json        {"last_wrap_seq": n, "at": time, "rev": r}: the log entries up to n are folded into rolling.md; "at" is
+                      when the last wrap ran (an undo sets "undone_at" and gives "at" the time of the wrap whose version it put
+                      back); "rev" goes up by one at every commit and every undo (see ``Store.state``)
+    history/          the last HISTORY_KEEP versions of rolling.md that a wrap or an undo replaced, dated (see ``keep_history``)
     receipts.jsonl    every call to one of the five tools with its arguments, written before the tool runs, and its outcome after
     outbox.jsonl      every approved outward action: an "approved" line before delivery, then a line with the delivery result
     consumed.jsonl    spent outward-action nonces (one answer per form; it only grows)
@@ -17,18 +20,25 @@ so a crash never leaves a short file; appends (``append_line``) start on a fresh
 writes and fsync, and fsync the directory too when the append created the file. Every fsync goes through ``full_fsync``.
 The signing key and the spent-nonce file are written by ``gate.py`` through these helpers, the key once at startup and the
 nonces under the session lock.
+
+A wrap's commit and ``undo`` (run from the command line, in another process) both hold ``wrap_lock``, an flock on the data
+directory itself, for as long as they write, so neither sees the other half done. ``check`` takes no lock and writes nothing.
 """
 from __future__ import annotations
 
+import calendar
 import fcntl
 import hashlib
 import hmac
 import itertools
 import json
+import logging
 import os
 import re
 import sys
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -44,6 +54,12 @@ MAX_WORKLOG_SHOWN = 200
 MAX_PACKET_CHARS = 60_000
 ARG_CHARS = 4000     # one argument value is cut to this in a receipt (the cut is marked)
 _TORN_SEQ = re.compile(r'\{"seq":(\d{1,15}),')   # a torn worklog line that got past its seq
+HISTORY_KEEP = 14
+# history/<UTC time>.<wrap|undone>.<marker while this version was current>-<marker after it was replaced>
+#         .r<revision that made this version current>-<revision of the step that replaced it>.md
+_HISTORY_NAME = re.compile(r"^(\d{8}T\d{6}\.\d{6}Z)\.(wrap|undone)\.(\d{1,15})-(\d{1,15})\.r(\d{1,15})-(\d{1,15})\.md$")
+
+logger = logging.getLogger("harness-connector")
 
 
 def now_iso() -> str:
@@ -54,12 +70,15 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def wrap_base(key: bytes, rolling: str, through: int) -> str:
+def wrap_base(key: bytes, rolling: str, through: int, last: int, rev: int) -> str:
     """A wrap's ``base``: an HMAC-SHA256 under the session key that binds the rolling memory (the whole file, as
-    ``Store.rolling_bytes`` returns it, decoded with ``surrogateescape``) AND the last log entry the packet held, so a
-    change anywhere in the file, or a commit with a different ``through`` (entries the packet never showed), is refused,
-    and a base cannot be computed without the packet. ``surrogateescape`` turns the file's text back into its exact bytes."""
-    return hmac.new(key, (rolling + "\0" + str(through)).encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()
+    ``Store.rolling_bytes`` returns it, decoded with ``surrogateescape``), the last log entry the packet held, where the
+    last wrap ended when the packet was made, AND state.json's revision then, so a change anywhere in the file, a commit
+    with a different ``through`` (entries the packet never showed), a marker moved back by ``undo``, or any commit or undo
+    since the packet (even one that left the file and the marker as they were) is refused, and a base cannot be computed
+    without the packet. ``surrogateescape`` turns the file's text back into its exact bytes."""
+    return hmac.new(key, (rolling + "\0" + str(through) + "\0" + str(last) + "\0" + str(rev)).encode("utf-8", "surrogateescape"),
+                    hashlib.sha256).hexdigest()
 
 
 def full_fsync(fd: int) -> None:
@@ -195,7 +214,29 @@ def cut_args(value: Any, depth: int = 0) -> Any:
 
 
 class RollingChanged(ValueError):
-    """rolling.md no longer holds the bytes a wrap was checked against, so it was not replaced (rolling.prev.md was already rewritten)."""
+    """rolling.md, or the wrap marker or revision, is no longer what a wrap (or an undo) was checked against, so nothing was
+    replaced (see ``commit_wrap`` for the one short step in which rolling.prev.md was already rewritten)."""
+
+
+class NothingToUndo(ValueError):
+    """undo found no version it can put back, or a history that does not line up with state.json; nothing was changed."""
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    path: Path
+    stamp: str         # UTC, 20261213T174500.123456Z: when this version was replaced
+    kind: str          # "wrap" (a wrap replaced it; undo can put it back) or "undone" (an undo replaced it; never put back)
+    before: int        # the wrap marker while this version was rolling.md
+    after: int         # the wrap marker once it was replaced
+    rev_made: int      # the revision at which this version became rolling.md (state.json's "text_rev" while it was)
+    rev_after: int     # state.json's revision once it was replaced (the step that replaced it wrote this revision)
+
+    @property
+    def when(self) -> str:
+        """The stamp in the form ``now_iso`` writes: 2026-12-13T17:45:00+0000."""
+        s = self.stamp
+        return f"{s[0:4]}-{s[4:6]}-{s[6:8]}T{s[9:11]}:{s[11:13]}:{s[13:15]}+0000"
 
 
 class Store:
@@ -211,6 +252,7 @@ class Store:
         self.outbox_path = self.root / "outbox.jsonl"
         self.consumed_path = self.root / "consumed.jsonl"
         self.key_path = self.root / ".state_key"
+        self.history_dir = self.root / "history"
 
     # -- reads --
     def profile(self) -> str:
@@ -258,13 +300,23 @@ class Store:
             return EMPTY_ROLLING.encode("utf-8")
 
     def state(self) -> dict[str, Any]:
+        """state.json, with "rev" and "text_rev" always present. "rev" goes up by one at every commit and every undo (a wrap's
+        base binds it, so a packet made before either is refused). "text_rev" is the revision at which the current
+        rolling.md became current: an undo writes it (it puts back an older version), otherwise it equals "rev". A file
+        without them (the released version wrote none) reads as revision 0. A missing file is a directory that never
+        wrapped. Raises ValueError if the file is damaged."""
         try:
             st = json.loads(self.state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return {"last_wrap_seq": 0}
-        seq = st.get("last_wrap_seq") if isinstance(st, dict) else None
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            return {"last_wrap_seq": 0, "rev": 0, "text_rev": 0}
+        if not isinstance(st, dict):
             raise ValueError("state.json is damaged: refusing to guess where the last wrap ended")
+        st.setdefault("rev", 0)
+        st.setdefault("text_rev", st["rev"])
+        for name in ("last_wrap_seq", "rev", "text_rev"):
+            v = st[name] if name in st else None
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                raise ValueError("state.json is damaged: refusing to guess where the last wrap ended")
         return st
 
     def _worklog_scan(self) -> tuple[list[dict[str, Any]], int]:
@@ -313,22 +365,150 @@ class Store:
         """A new rolling memory as ``commit_wrap`` stores it: trailing newlines stripped, exactly one put back."""
         return text.rstrip("\n") + "\n"
 
-    def commit_wrap(self, new_text: str, through: int, old: bytes) -> None:
-        """Keep ``old`` (the bytes the wrap was checked against) as .prev, install the new rolling file, then advance the
-        wrap marker (in that order, so a crash between the last two leaves entries to fold again rather than entries marked
-        folded that were not). The previous version is written first (a slow fsync), then rolling.md is read once more and
-        ``RollingChanged`` is raised if it no longer equals ``old``, so only the new file's own write and rename (a short
-        step) sit between that read and the replace. A file cannot be locked against an editor, so an edit landing in that
-        step is still lost; ``rolling.prev.md`` then holds ``old``, not the edit."""
-        install_file(self.prev_path, old, replace=True)
+    def commit_wrap(self, new_text: str, through: int, old: bytes, last: int, rev: int) -> None:
+        """Install a wrap checked against ``old`` (rolling.md's bytes), ``last`` (the wrap marker) and ``rev`` (state.json's
+        revision), all read when its base was checked. Under ``wrap_lock`` (which ``undo`` also holds, so an undo lands
+        wholly before or after this), before anything is written: state.json is read again and ``RollingChanged`` is raised
+        if its marker or revision moved (another commit or an undo ran since the check, even one that left rolling.md's
+        bytes as they were), and so it is if rolling.md no longer equals ``old``. Then ``old`` is kept as .prev, the new
+        rolling file is installed, and the marker is advanced with the revision one up (in that order, so a crash between the
+        last two leaves entries to fold again rather than entries marked folded that were not). The previous version is
+        written before the replace (a slow fsync), so rolling.md is read once more after it and ``RollingChanged`` is raised
+        if it changed, so only the new file's own write and rename (a short step) sit between that read and the replace. A
+        file cannot be locked against an editor, so an edit landing in that step is still lost; an edit landing during the
+        .prev write is refused with ``rolling.prev.md`` already holding ``old``. Once the marker is written, ``old`` is also
+        kept in history/ under the new revision; a failure there is logged and the wrap stands."""
+        with self.wrap_lock():
+            st = self.state()
+            if st["last_wrap_seq"] != last or st["rev"] != rev:
+                raise RollingChanged("a commit or an undo ran after the wrap was checked")
+            self._still(old)
+            install_file(self.prev_path, old, replace=True)
+            self._still(old)
+            atomic_write(self.rolling_path, self.stored_rolling(new_text))
+            atomic_write(self.state_path, json.dumps({"last_wrap_seq": through, "at": now_iso(), "rev": rev + 1}) + "\n")
+            try:
+                self.keep_history(old, "wrap", last, through, st["text_rev"], rev + 1)
+            except (OSError, ValueError) as e:
+                logger.error("the wrap is installed, but the version it replaced was not kept in history/: %s", e)
+
+    def _still(self, old: bytes) -> None:
+        """Raise ``RollingChanged`` unless rolling.md still holds ``old`` (OSError if it cannot be read)."""
         try:
             now = self.rolling_bytes()
         except OSError as e:
             raise OSError(f"rolling.md could not be read again before the replace ({e.strerror or type(e).__name__})") from None
         if now != old:
             raise RollingChanged("rolling.md changed while the wrap was being checked")
-        atomic_write(self.rolling_path, self.stored_rolling(new_text))
-        atomic_write(self.state_path, json.dumps({"last_wrap_seq": through}) + "\n")
+
+    # -- history and undo --
+    @contextmanager
+    def wrap_lock(self):
+        """An exclusive flock on the data directory, held by a wrap's commit and by ``undo`` (blocking: each holds it for a
+        few writes). It is not ``.lock``, which ``serve`` holds for as long as it runs."""
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)      # closing the descriptor releases the lock
+
+    def history(self) -> list[HistoryEntry]:
+        """history/'s entries, oldest first (a missing folder is an empty history; other files in it are ignored)."""
+        try:
+            names = os.listdir(self.history_dir)
+        except FileNotFoundError:
+            return []
+        out = []
+        for name in sorted(names):
+            m = _HISTORY_NAME.match(name)
+            if m:
+                out.append(HistoryEntry(self.history_dir / name, m[1], m[2], int(m[3]), int(m[4]), int(m[5]), int(m[6])))
+        return out
+
+    def keep_history(self, data: bytes, kind: str, before: int, after: int, rev_made: int, rev_after: int) -> HistoryEntry:
+        """Install ``data`` whole in history/ (0700 folder, 0600 file, like rolling.md), named so that the names sort in the
+        order they were written (a stamp at or before the newest one is moved just past it), then drop all but the newest
+        HISTORY_KEEP entries. Raises OSError if the entry cannot be written; a failed trim is only logged."""
+        try:
+            os.mkdir(self.history_dir, 0o700)
+            os.chmod(self.history_dir, 0o700)       # mkdir's mode is filtered by the umask
+        except FileExistsError:
+            pass
+        entries = self.history()
+        ns = time.time_ns() // 1000 * 1000
+        if entries:
+            newest = entries[-1].stamp
+            last_ns = calendar.timegm(time.strptime(newest[:15], "%Y%m%dT%H%M%S")) * 10**9 + int(newest[16:22]) * 1000
+            ns = max(ns, last_ns + 1000)
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(ns // 10**9)) + f".{ns % 10**9 // 1000:06d}Z"
+        path = self.history_dir / f"{stamp}.{kind}.{before}-{after}.r{rev_made}-{rev_after}.md"
+        install_file(path, data, replace=True)
+        for gone in entries[:max(0, len(entries) + 1 - HISTORY_KEEP)]:
+            try:
+                gone.path.unlink()
+            except OSError as e:
+                logger.error("an old history entry was not removed (%s): %s", gone.path.name, e)
+        return HistoryEntry(path, stamp, kind, before, after, rev_made, rev_after)
+
+    def undo(self) -> dict[str, Any]:
+        """Put back the version the newest wrap in history/ replaced, and move the wrap marker back to where it was before
+        that wrap, so the log entries it folded in wait for the next wrap again. The version being replaced goes into
+        history/ as "undone" (never put back by a later undo, so a second undo steps further back, never forward).
+        Raises NothingToUndo (nothing changed) when no wrap is in history/ or the newest one is not the step that made the
+        current rolling.md (its revision is not state.json's "text_rev", or it did not end at the current marker: a history
+        entry is missing), RollingChanged when rolling.md changed during the undo (its copy may already be in history/),
+        ValueError for a damaged state.json and OSError for a file that cannot be read or written (the log is read before
+        anything is written, so an unreadable log changes nothing).
+
+        Order: read the log, keep the current version, read rolling.md again, write the marker back (with the revision one
+        up and "text_rev" set to the revision at which the restored version became current), then rolling.md, then drop the
+        restored entry. A crash after the marker and before rolling.md leaves entries to fold again, never entries marked
+        folded that the memory does not hold; a crash before the entry is dropped leaves it in history/, no longer the step
+        that made the current version, so the next undo refuses rather than stepping twice. Never delete that entry: if the
+        crash came before rolling.md was written, it can hold the only copy of the version being put back (three wraps, an
+        undo, then a second undo stopped there). Keep it and compare it with rolling.md; if rolling.md does not hold its
+        text, keep a copy of rolling.md and put the entry's text in rolling.md (the marker already matches it). To let a
+        later undo step further back, move the entry out of history/ (keep it). A file cannot be locked against an editor: an edit saved to rolling.md between the second read
+        and the replace is lost (the edge ``commit_wrap`` has too). A wrap that began before this undo is refused at
+        commit: the revision its ``base`` binds has moved."""
+        with self.wrap_lock():
+            st0 = self.state()
+            marker = st0["last_wrap_seq"]
+            log = self.worklog()
+            entries = self.history()
+            wraps = [e for e in entries if e.kind == "wrap"]
+            if not wraps:
+                raise NothingToUndo("history/ holds no version a wrap replaced, so there is nothing to put back"
+                                    + (" (rolling.prev.md is there; copy it by hand if you mean to)" if self.prev_path.exists() else ""))
+            e = wraps[-1]
+            if e.after != marker or e.rev_after != st0["text_rev"]:
+                raise NothingToUndo(f"the newest version in history/ ({e.path.name}) was replaced by the wrap that ended at log "
+                                    f"entry {e.after} at revision {e.rev_after}, but state.json says the current memory was made "
+                                    f"at revision {st0['text_rev']} and the last wrap ended at {marker}, so a step is missing "
+                                    "from history/ (a history write failed, or the files were edited)")
+            restore = e.path.read_bytes()
+            try:
+                current = self.rolling_path.read_bytes()
+            except FileNotFoundError:
+                current = None
+            rev = st0["rev"] + 1
+            undone = self.keep_history(current, "undone", marker, e.before, st0["text_rev"], rev) if current is not None else None
+            try:
+                again = self.rolling_path.read_bytes()
+            except FileNotFoundError:
+                again = None
+            if again != current:
+                raise RollingChanged("rolling.md changed while the undo was running")
+            st: dict[str, Any] = {"last_wrap_seq": e.before, "undone_at": now_iso(), "rev": rev, "text_rev": e.rev_made}
+            if len(wraps) > 1 and wraps[-2].rev_after == e.rev_made:
+                st["at"] = wraps[-2].when      # the wrap that wrote the version put back (when history still holds it)
+            atomic_write(self.state_path, json.dumps(st) + "\n")
+            install_file(self.rolling_path, restore, replace=True)
+            e.path.unlink(missing_ok=True)      # its bytes are rolling.md now (a full history may have trimmed it already)
+            _fsync_dir(self.history_dir)
+        folded = [r for r in log if e.before < r["seq"] <= e.after]
+        return {"restored": e, "undone": undone, "before": e.before, "after": e.after, "entries": folded}
 
     def receipt(self, record: dict[str, Any]) -> None:
         append_line(self.receipts_path, {"at": now_iso(), **record})
