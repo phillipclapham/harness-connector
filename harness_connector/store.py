@@ -55,6 +55,8 @@ MAX_PACKET_CHARS = 60_000
 ARG_CHARS = 4000     # one argument value is cut to this in a receipt (the cut is marked)
 _TORN_SEQ = re.compile(r'\{"seq":(\d{1,15}),')   # a torn worklog line that got past its seq
 HISTORY_KEEP = 14
+STOPPED_UNDO_STEPS = ("Compare that file with rolling.md. If rolling.md does not hold its text, keep a copy of rolling.md and put the "
+                      "file's text in rolling.md (the wrap marker already matches it). Then move the file out of history/ and keep it")
 # history/<UTC time>.<wrap|undone>.<marker while this version was current>-<marker after it was replaced>
 #         .r<revision that made this version current>-<revision of the step that replaced it>.md
 _HISTORY_NAME = re.compile(r"^(\d{8}T\d{6}\.\d{6}Z)\.(wrap|undone)\.(\d{1,15})-(\d{1,15})\.r(\d{1,15})-(\d{1,15})\.md$")
@@ -426,10 +428,11 @@ class Store:
                 out.append(HistoryEntry(self.history_dir / name, m[1], m[2], int(m[3]), int(m[4]), int(m[5]), int(m[6])))
         return out
 
-    def keep_history(self, data: bytes, kind: str, before: int, after: int, rev_made: int, rev_after: int) -> HistoryEntry:
+    def keep_history(self, data: bytes, kind: str, before: int, after: int, rev_made: int, rev_after: int,
+                     trim: bool = True) -> HistoryEntry:
         """Install ``data`` whole in history/ (0700 folder, 0600 file, like rolling.md), named so that the names sort in the
-        order they were written (a stamp at or before the newest one is moved just past it), then drop all but the newest
-        HISTORY_KEEP entries. Raises OSError if the entry cannot be written; a failed trim is only logged."""
+        order they were written (a stamp at or before the newest one is moved just past it), then trim (``undo`` passes
+        ``trim=False`` and trims once its restore is done). Raises OSError if the entry cannot be written."""
         try:
             os.mkdir(self.history_dir, 0o700)
             os.chmod(self.history_dir, 0o700)       # mkdir's mode is filtered by the umask
@@ -444,12 +447,25 @@ class Store:
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(ns // 10**9)) + f".{ns % 10**9 // 1000:06d}Z"
         path = self.history_dir / f"{stamp}.{kind}.{before}-{after}.r{rev_made}-{rev_after}.md"
         install_file(path, data, replace=True)
-        for gone in entries[:max(0, len(entries) + 1 - HISTORY_KEEP)]:
+        if trim:
+            self.trim_history()
+        return HistoryEntry(path, stamp, kind, before, after, rev_made, rev_after)
+
+    def trim_history(self) -> None:
+        """Drop all but the newest HISTORY_KEEP entries; a file that cannot be removed is only logged."""
+        for gone in self.history()[:-HISTORY_KEEP]:
             try:
                 gone.path.unlink()
             except OSError as e:
                 logger.error("an old history entry was not removed (%s): %s", gone.path.name, e)
-        return HistoryEntry(path, stamp, kind, before, after, rev_made, rev_after)
+
+    def stopped_undo(self, st: dict[str, Any]) -> HistoryEntry | None:
+        """The history entry an undo was putting back when it stopped after writing ``st`` (state.json), or None. That undo's
+        state names the revision the entry was made at, and only its last step takes the entry out of history/."""
+        wraps = [e for e in self.history() if e.kind == "wrap"]
+        if "undone_at" in st and wraps and wraps[-1].rev_made == st["text_rev"] and wraps[-1].before == st["last_wrap_seq"]:
+            return wraps[-1]
+        return None
 
     def undo(self) -> dict[str, Any]:
         """Put back the version the newest wrap in history/ replaced, and move the wrap marker back to where it was before
@@ -463,7 +479,7 @@ class Store:
 
         Order: read the log, keep the current version, read rolling.md again, write the marker back (with the revision one
         up and "text_rev" set to the revision at which the restored version became current), then rolling.md, then drop the
-        restored entry. A crash after the marker and before rolling.md leaves entries to fold again, never entries marked
+        restored entry and trim history/ (last, so an undo that fails has removed no older version). A crash after the marker and before rolling.md leaves entries to fold again, never entries marked
         folded that the memory does not hold; a crash before the entry is dropped leaves it in history/, no longer the step
         that made the current version, so the next undo refuses rather than stepping twice. Never delete that entry: if the
         crash came before rolling.md was written, it can hold the only copy of the version being put back (three wraps, an
@@ -480,8 +496,11 @@ class Store:
             wraps = [e for e in entries if e.kind == "wrap"]
             if not wraps:
                 raise NothingToUndo("history/ holds no version a wrap replaced, so there is nothing to put back"
-                                    + (" (rolling.prev.md is there; copy it by hand if you mean to)" if self.prev_path.exists() else ""))
+                                    + (" (rolling.prev.md is there, but putting it back by hand leaves the log entries that wrap "
+                                       "folded in marked as folded, so the next wrap will not see them)" if self.prev_path.exists() else ""))
             e = wraps[-1]
+            if self.stopped_undo(st0):
+                raise NothingToUndo(f"an earlier undo stopped while it was putting back history/{e.path.name}. {STOPPED_UNDO_STEPS}")
             if e.after != marker or e.rev_after != st0["text_rev"]:
                 raise NothingToUndo(f"the newest version in history/ ({e.path.name}) was replaced by the wrap that ended at log "
                                     f"entry {e.after} at revision {e.rev_after}, but state.json says the current memory was made "
@@ -493,7 +512,7 @@ class Store:
             except FileNotFoundError:
                 current = None
             rev = st0["rev"] + 1
-            undone = self.keep_history(current, "undone", marker, e.before, st0["text_rev"], rev) if current is not None else None
+            undone = self.keep_history(current, "undone", marker, e.before, st0["text_rev"], rev, trim=False) if current is not None else None
             try:
                 again = self.rolling_path.read_bytes()
             except FileNotFoundError:
@@ -505,7 +524,8 @@ class Store:
                 st["at"] = wraps[-2].when      # the wrap that wrote the version put back (when history still holds it)
             atomic_write(self.state_path, json.dumps(st) + "\n")
             install_file(self.rolling_path, restore, replace=True)
-            e.path.unlink(missing_ok=True)      # its bytes are rolling.md now (a full history may have trimmed it already)
+            e.path.unlink(missing_ok=True)      # its bytes are rolling.md now
+            self.trim_history()
             _fsync_dir(self.history_dir)
         folded = [r for r in log if e.before < r["seq"] <= e.after]
         return {"restored": e, "undone": undone, "before": e.before, "after": e.after, "entries": folded}

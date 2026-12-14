@@ -491,11 +491,15 @@ def test_10_an_undo_stopped_before_rolling_md_leaves_the_only_copy_in_history(en
     assert holders == [entry.path]                                                 # the only copy of R1
     code, out = run(capsys, "undo", "--data", str(data))
     assert code == 1 and entry.path.name in out and entry.path.exists()            # refused, entry untouched
+    assert "earlier undo stopped" in out
+    code, out = run(capsys, "check", "--data", str(data))                         # check must not call this fine
+    assert code == 2 and entry.path.name in out and "undo stopped" in out
     # the documented steps: keep it, compare with rolling.md, keep a copy of rolling.md, put the entry's text in rolling.md
     assert (data / "rolling.md").read_bytes() != entry.path.read_bytes()
     (data.parent / "rolling.md.kept").write_bytes((data / "rolling.md").read_bytes())
     (data / "rolling.md").write_bytes(entry.path.read_bytes())
     assert [e["text"] for e in sess.store.since_wrap()] == ["R2", "R3"]           # the marker already matches R1
+    assert run(capsys, "check", "--data", str(data))[0] == 0                       # put back by hand: fine again
     wrap(sess, "R1 plus R2 and R3")                                                 # and a wrap from there works
     assert sess.store.since_wrap() == [] and entry.path.read_text() == "R1\n"
 
@@ -536,3 +540,36 @@ def test_13_stale_base_refusals_name_an_undo_or_another_wrap(env, capsys):
     wrap(sess, "R3b", log="three")                                                  # another wrap, further through
     out = text_of(call(sess, "wrap_commit", {"text": "R4", "base": base, "through": through}))
     assert "outside the log" in out and "Another wrap may have run" in out
+
+
+def test_14_undo_on_a_full_history_never_drops_an_older_version(env, capsys, monkeypatch):
+    import harness_connector.store as store_mod
+    data, sess = env
+    for i in range(HISTORY_KEEP + 1):
+        wrap(sess, f"v{i}", log=f"e{i}")
+    full = {h.path.name for h in sess.store.history()}
+    assert len(full) == HISTORY_KEEP
+
+    def no_state(path, text):
+        raise OSError(28, "No space left on device", str(path))
+    with monkeypatch.context() as m:
+        m.setattr(store_mod, "atomic_write", no_state)
+        assert run(capsys, "undo", "--data", str(data))[0] == 2
+    assert full <= {h.path.name for h in sess.store.history()}                      # a failed undo removed nothing
+    steps = 0
+    while run(capsys, "undo", "--data", str(data))[0] == 0:
+        steps += 1
+    assert steps == HISTORY_KEEP - 1 and len(sess.store.history()) <= HISTORY_KEEP    # the failed undo's extra copy cost one
+    assert (data / "rolling.md").read_text() == "v1\n"
+
+
+def test_15_a_data_path_under_an_unsearchable_parent_is_exit_2(env, capsys):
+    data, _ = env
+    if os.geteuid() == 0:
+        pytest.skip("root searches any directory")
+    os.chmod(data.parent, 0)
+    try:
+        codes = [run(capsys, cmd, "--data", str(data))[0] for cmd in ("check", "undo")]
+    finally:
+        os.chmod(data.parent, 0o700)
+    assert codes == [2, 2]

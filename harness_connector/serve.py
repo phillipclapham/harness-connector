@@ -56,8 +56,8 @@ def _rolling_cap(value: str) -> int:
 def undo_data_dir(data: Path) -> tuple[int, str]:
     """(exit code, plain text) for ``harness-connector undo``: 0 done, 1 nothing to undo or refused (nothing changed, or as
     said), 2 data that cannot be read or written."""
-    if not data.is_dir():
-        return 2, f"error: {data} is not a directory. Nothing changed.\n"
+    if not os.path.isdir(data):      # Path.is_dir raises when a parent directory cannot be searched
+        return 2, f"error: {data} is not a directory, or cannot be reached. Nothing changed.\n"
     try:
         done = Store(data).undo()
     except NothingToUndo as e:

@@ -1,17 +1,18 @@
 """``harness-connector check``: did the last wrap run, what waits for the next one, and what the last wrap dropped.
 
-Read only: it opens state.json, worklog.jsonl, rolling.md and rolling.prev.md for reading, writes nothing and takes no lock,
+Read only: it opens state.json, worklog.jsonl, rolling.md, rolling.prev.md and history/ for reading, writes nothing and takes no lock,
 so it runs beside a serving process. It never opens the signing key or a token file. No model is called: "dropped" is a word
 match, so a reworded line shows up too.
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from datetime import datetime
 from pathlib import Path
 
-from .store import EMPTY_ROLLING, Store
+from .store import EMPTY_ROLLING, STOPPED_UNDO_STEPS, Store
 
 CHECK_READ_BYTES = 1 << 20      # rolling.md and rolling.prev.md are read up to this much
 _WORD = re.compile(r"\w+")
@@ -64,7 +65,7 @@ def _when(at: object, now: float) -> str:
 
 def report(data: Path, max_age_hours: float, now: float | None = None) -> tuple[int, str]:
     """(exit code, plain text): 0 fine, 1 the oldest waiting log entry is older than ``max_age_hours``, 2 unreadable data
-    (not a data directory, a damaged or unreadable file, rolling.md or rolling.prev.md missing after a wrap, or a waiting entry whose time
+    (not a data directory, a damaged or unreadable file, an undo that stopped part-way, rolling.md or rolling.prev.md missing after a wrap, or a waiting entry whose time
     cannot be read when no readable one is already late). state.json is read once; every line uses that one marker."""
     now = time.time() if now is None else now
     out = [f"harness-connector check: {data}"]
@@ -72,8 +73,8 @@ def report(data: Path, max_age_hours: float, now: float | None = None) -> tuple[
     def cannot(reason: str) -> tuple[int, str]:
         return 2, "\n".join(out + [f"CANNOT READ: {reason}", "result: exit 2"]) + "\n"
 
-    if not data.is_dir():
-        return cannot(f"{data} is not a directory.")
+    if not os.path.isdir(data):      # Path.is_dir raises when a parent directory cannot be searched
+        return cannot(f"{data} is not a directory, or cannot be reached.")
     store = Store(data)
     try:            # a directory that can be listed but not searched raises here, before the reads below
         known = any(p.exists() for p in (store.profile_path, store.rolling_path, store.state_path, store.worklog_path))
@@ -91,6 +92,9 @@ def report(data: Path, max_age_hours: float, now: float | None = None) -> tuple[
         waiting = [r for r in store.worklog() if r["seq"] > st["last_wrap_seq"]]
         current, current_cut = _read(store.rolling_path)
         prev, prev_cut = _read(store.prev_path)
+        stopped = store.stopped_undo(st)
+        if stopped and _read(stopped.path)[0] == current:      # it stopped after rolling.md was written: nothing is owed
+            stopped = None
     except (OSError, ValueError) as e:
         if isinstance(e, OSError):
             name = Path(e.filename).name + ": " if e.filename else ""
@@ -104,6 +108,10 @@ def report(data: Path, max_age_hours: float, now: float | None = None) -> tuple[
     if prev is None and not state_missing:
         return cannot("rolling.prev.md is missing, though state.json records a wrap: the backup of the version the last "
                       "wrap replaced was moved or deleted (history/ may hold a copy).")
+
+    if stopped:
+        return cannot(f"an undo stopped before it put back history/{stopped.path.name}, so rolling.md may still hold the memory it "
+                      f"was taking out. {STOPPED_UNDO_STEPS}.")
 
     if state_missing:
         out.append("last wrap: none has run yet (no state.json)")
