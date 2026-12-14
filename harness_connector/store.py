@@ -461,9 +461,11 @@ class Store:
 
     def stopped_undo(self, st: dict[str, Any]) -> HistoryEntry | None:
         """The history entry an undo was putting back when it stopped after writing ``st`` (state.json), or None. That undo's
-        state names the revision the entry was made at, and only its last step takes the entry out of history/."""
-        wraps = [e for e in self.history() if e.kind == "wrap"]
-        if "undone_at" in st and wraps and wraps[-1].rev_made == st["text_rev"] and wraps[-1].before == st["last_wrap_seq"]:
+        state names the revision the entry was made at, and only its last step takes the entry out of history/. An entry newer than ``st`` is a wrap that ran after ``st`` was read."""
+        if "undone_at" not in st:
+            return None
+        wraps = [e for e in self.history() if e.kind == "wrap" and e.rev_after < st["rev"]]
+        if wraps and wraps[-1].rev_made == st["text_rev"] and wraps[-1].before == st["last_wrap_seq"]:
             return wraps[-1]
         return None
 

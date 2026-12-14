@@ -573,3 +573,13 @@ def test_15_a_data_path_under_an_unsearchable_parent_is_exit_2(env, capsys):
     finally:
         os.chmod(data.parent, 0o700)
     assert codes == [2, 2]
+
+
+def test_16_a_wrap_after_an_undo_is_not_taken_for_a_stopped_undo(env, capsys):
+    data, sess = env
+    for text in ("R1", "R2"):
+        wrap(sess, text, log=text)
+    assert run(capsys, "undo", "--data", str(data))[0] == 0
+    read_before = sess.store.state()                    # what a check beside the server had read when the next wrap landed
+    wrap(sess, "R3")
+    assert sess.store.stopped_undo(read_before) is None and sess.store.stopped_undo(sess.store.state()) is None
